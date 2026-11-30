@@ -9,18 +9,26 @@ on:
   push:
     branches: [main]
 
+# Three jobs side by side, so the wait is the slowest of them and not their
+# sum. It matters most on a cold cache, which is the usual case here: GitHub
+# drops a cache nobody has read for a week, and this repository often goes
+# longer than that between pull requests. Cold, the two generator checks
+# compile templ and sqlc from source (about 80 s between them), and used to
+# run in front of everything else.
+env:
+  # Don't worry, this is a key used only for testing.
+  JWT_PRIVATE_KEY: |
+    -----BEGIN EC PRIVATE KEY-----
+    MHcCAQEEICQMNHONu2Sud2tu6jgOZs3LIj5yOZr89NBMLYiyqBK/oAoGCCqGSM49
+    AwEHoUQDQgAERCHWHrX20emk31HypGNgptwBjdZOyBybV/9BLTbJPj8UsZ/46ri5
+    /eFKkRfNApxFU/5lk1RGQJqt8t0GvkkJdw==
+    -----END EC PRIVATE KEY-----
+  JWT_ISSUER: http://localhost:8080
+
 jobs:
-  lint-and-test:
+  generated:
+    name: Generated code is current
     runs-on: ubuntu-latest
-    env:
-      # Don't worry, this is a key used only for testing.
-      JWT_PRIVATE_KEY: |
-        -----BEGIN EC PRIVATE KEY-----
-        MHcCAQEEICQMNHONu2Sud2tu6jgOZs3LIj5yOZr89NBMLYiyqBK/oAoGCCqGSM49
-        AwEHoUQDQgAERCHWHrX20emk31HypGNgptwBjdZOyBybV/9BLTbJPj8UsZ/46ri5
-        /eFKkRfNApxFU/5lk1RGQJqt8t0GvkkJdw==
-        -----END EC PRIVATE KEY-----
-      JWT_ISSUER: http://localhost:8080
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -29,9 +37,6 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-
-      - name: Verify dependencies
-        run: go mod verify
 
       # The generated *_templ.go files are committed (go build / the steps below
       # never run `templ generate`). Regenerate here and fail if anything drifts,
@@ -64,6 +69,21 @@ jobs:
       - name: Verify sqlc output matches the migrations
         run: make sqlc-check
 
+  test:
+    name: Vet, build and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Verify dependencies
+        run: go mod verify
+
       - name: Run go vet
         run: go vet ./...
 
@@ -73,10 +93,22 @@ jobs:
       - name: Run unit tests
         run: go test -v ./...
 
+  integration:
+    name: Integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
       # Integration tests are gated behind the `integration` build tag. They use
       # testcontainers to spin up Postgres/RustFS, which relies on the Docker
       # daemon available on GitHub-hosted ubuntu runners. Scoped to the packages
       # that hold them and to the suite/test entrypoints so the untagged unit
       # tests (already run above) aren't rebuilt and re-run a second time.
       - name: Run integration tests
-        run: go test -v -tags integration -timeout 600s -run 'TestOAuthFlowSuite|TestAvatarFlowSuite|TestUpAgainstPostgres|TestCLI' ./pkg/httpserver/ ./db/migrations/ ./cmd/identity-cli/cmd/ ./cmd/identity-cli/internal/ops/ ./cmd/identity-cli/internal/ui/
+        run: go test -v -tags integration -timeout 600s -run 'TestOAuthFlowSuite|TestAvatarFlowSuite|TestUpAgainstPostgres|TestCLI|TestTestPasswordHash' ./pkg/httpserver/ ./db/migrations/ ./cmd/identity-cli/cmd/ ./cmd/identity-cli/internal/ops/ ./cmd/identity-cli/internal/ui/

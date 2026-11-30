@@ -24,13 +24,21 @@ RUN apk add --no-cache git
 
 WORKDIR /build
 
-# Copy go mod files and download dependencies
 COPY go.mod go.sum ./
-RUN go mod download
 
-# Pre-compile the heavy dependencies so they land in the Go build cache in a
-# layer that only invalidates when go.mod/go.sum change. Env and flags must
-# match the final go build exactly, or the cache entries won't be reused.
+# Fetch and pre-compile the heavy dependencies so they land in the Go build
+# cache in a layer that only invalidates when go.mod/go.sum change. Env and
+# flags must match the final go build exactly, or the cache entries won't be
+# reused.
+#
+# There is deliberately no `go mod download` before it: that fetches every
+# module go.mod names, the test-only ones too (testcontainers and the Docker
+# client behind it), and every build then downloads or rebuilds that layer.
+# Building these packages fetches what the server links. The downloaded
+# archives are deleted once unpacked. A dependency the server gains that is
+# not reachable from this list is fetched by the final build instead: slower,
+# never wrong. If the final build gets slow, compare this list with
+#   go list -f '{{join .Imports "\n"}}' ./... | grep '\.' | sort -u
 RUN CGO_ENABLED=0 GOOS=linux go build \
     github.com/aws/aws-sdk-go-v2/service/s3 \
     github.com/aws/aws-sdk-go-v2/credentials \
@@ -45,7 +53,8 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
     github.com/resend/resend-go/v3 \
     github.com/spf13/cobra \
     github.com/lib/pq \
-    golang.org/x/crypto/argon2
+    golang.org/x/crypto/argon2 \
+    && find /go/pkg/mod/cache/download -name '*.zip' -delete
 
 # Copy source code
 COPY . .
