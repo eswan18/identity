@@ -10,7 +10,7 @@ steps:
         docker buildx create --use --driver docker-container
         docker buildx build \
           --cache-from type=registry,ref=us-central1-docker.pkg.dev/ethans-services/containers/identity:buildcache \
-          --cache-to type=registry,ref=us-central1-docker.pkg.dev/ethans-services/containers/identity:buildcache,mode=max \
+          --cache-to type=registry,ref=us-central1-docker.pkg.dev/ethans-services/containers/identity:buildcache,mode=max,compression=zstd,force-compression=true \
           -t us-central1-docker.pkg.dev/ethans-services/containers/identity:$SHORT_SHA \
           --push \
           .

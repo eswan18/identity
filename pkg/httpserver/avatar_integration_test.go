@@ -519,7 +519,7 @@ func (s *AvatarFlowSuite) mustRegisterUser() (db.AuthUser, string) {
 	emailAddr := username + "@example.com"
 
 	// Hash password
-	passwordHash, err := auth.HashPassword(password)
+	passwordHash, err := testPasswordHash(password)
 	s.Require().NoError(err)
 
 	user, err := s.datastore.Q.CreateUser(s.T().Context(), db.CreateUserParams{

@@ -75,7 +75,7 @@ func (s *OAuthFlowSuite) TestPasswordResetFlow() {
 	newPassword := "newpassword456"
 
 	// Create a user directly in the database
-	passwordHash, err := auth.HashPassword(originalPassword)
+	passwordHash, err := testPasswordHash(originalPassword)
 	s.Require().NoError(err)
 
 	user, err := s.datastore.Q.CreateUser(s.T().Context(), db.CreateUserParams{
@@ -212,7 +212,7 @@ func (s *OAuthFlowSuite) TestPasswordResetPasswordMismatch() {
 	// Create a user and token
 	username := s.mustGenerateRandomString(10)
 	emailAddr := username + "@example.com"
-	passwordHash, err := auth.HashPassword("password123")
+	passwordHash, err := testPasswordHash("password123")
 	s.Require().NoError(err)
 
 	user, err := s.datastore.Q.CreateUser(s.T().Context(), db.CreateUserParams{
@@ -246,7 +246,7 @@ func (s *OAuthFlowSuite) TestPasswordResetTooShort() {
 	// Create a user and token
 	username := s.mustGenerateRandomString(10)
 	emailAddr := username + "@example.com"
-	passwordHash, err := auth.HashPassword("password123")
+	passwordHash, err := testPasswordHash("password123")
 	s.Require().NoError(err)
 
 	user, err := s.datastore.Q.CreateUser(s.T().Context(), db.CreateUserParams{
@@ -294,7 +294,7 @@ func (s *OAuthFlowSuite) TestForgotUsernameFlow() {
 	// Create a user
 	username := s.mustGenerateRandomString(10)
 	emailAddr := username + "@example.com"
-	passwordHash, err := auth.HashPassword("password123")
+	passwordHash, err := testPasswordHash("password123")
 	s.Require().NoError(err)
 
 	_, err = s.datastore.Q.CreateUser(s.T().Context(), db.CreateUserParams{

@@ -244,7 +244,7 @@ func (s *OAuthFlowSuite) mustRegisterOAuthClient(params db.CreateOAuthClientPara
 }
 
 func (s *OAuthFlowSuite) mustRegisterUser(username, password, email string) UserWithPassword {
-	hashedPassword, err := auth.HashPassword(password)
+	hashedPassword, err := testPasswordHash(password)
 	s.Require().NoError(err)
 	authUser, err := s.datastore.Q.CreateUser(s.T().Context(), db.CreateUserParams{
 		Username:     username,

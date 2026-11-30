@@ -1,11 +1,15 @@
 # Git
 .git
+
+# Agent worktrees: whole copies of this repository.
+.claude
 .gitignore
 
 # Build artifacts
 auth-service
 register-client
 identity
+identity-cli
 *.exe
 *.exe~
 *.dll
