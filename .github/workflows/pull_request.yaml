@@ -33,10 +33,25 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      # This job keeps its own Go cache. setup-go's is one slot shared by
+      # every job with the same go.sum, filled by whichever finishes first
+      # (the quick vet-and-unit job) and never updated, so it holds none of
+      # what this job compiles and this job started cold every time.
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: false
+
+      - name: Restore this job's Go cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-generated-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum', 'Makefile') }}
+          restore-keys: |
+            go-generated-${{ runner.os }}-
 
       # The generated *_templ.go files are committed (go build / the steps below
       # never run `templ generate`). Regenerate here and fail if anything drifts,
@@ -100,10 +115,25 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      # This job keeps its own Go cache. setup-go's is one slot shared by
+      # every job with the same go.sum, filled by whichever finishes first
+      # (the quick vet-and-unit job) and never updated, so it holds none of
+      # what this job compiles and this job started cold every time.
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: false
+
+      - name: Restore this job's Go cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-integration-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum', 'Makefile') }}
+          restore-keys: |
+            go-integration-${{ runner.os }}-
 
       # Integration tests are gated behind the `integration` build tag. They use
       # testcontainers to spin up Postgres/RustFS, which relies on the Docker
