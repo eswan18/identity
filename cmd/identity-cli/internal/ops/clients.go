@@ -44,11 +44,11 @@ type ClientCreate struct {
 // ClientUpdate changes a client. A nil pointer or Keep edit leaves that field
 // alone.
 type ClientUpdate struct {
-	Name          *string
-	RedirectURIs  ListEdit
-	Scopes        *[]string
-	Confidential  *bool
-	Trusted       *bool
+	Name         *string
+	RedirectURIs ListEdit
+	Scopes       *[]string
+	Confidential *bool
+	Trusted      *bool
 	// DefaultResource: nil leaves it, "" clears it (tokens are for identity
 	// itself), anything else must name a registered resource.
 	DefaultResource *string
