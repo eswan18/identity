@@ -1,0 +1,36 @@
+package views
+
+// VerifyEmailView holds what the email-verification confirmation page shows.
+type VerifyEmailView struct {
+	Token     string
+	Email     string
+	Username  string
+	CSRFToken string
+}
+
+// VerifyEmail asks the reader to confirm, with a button, that the address
+// belongs to the named account. The emailed link only opens this page: a GET
+// verifies nothing, so mail scanners that follow links cannot verify an
+// address on someone's behalf, and the reader sees which account they are
+// vouching for before they do.
+templ VerifyEmail(data VerifyEmailView) {
+	@Layout("Verify Email") {
+		<div class="text-center mb-8">
+			<h1 class="card-title justify-center text-2xl">Verify your email</h1>
+			<p class="text-sm text-base-content/60">Confirm that this address belongs to this account</p>
+		</div>
+		<div class="bg-base-200 rounded-lg p-4 mb-6 text-sm">
+			<p><span class="text-base-content/60">Email:</span> <strong>{ data.Email }</strong></p>
+			<p><span class="text-base-content/60">Account:</span> <strong>{ data.Username }</strong></p>
+		</div>
+		<form method="POST" action="/oauth/verify-email">
+			<input type="hidden" name="csrf_token" value={ data.CSRFToken }/>
+			<input type="hidden" name="token" value={ data.Token }/>
+			<button type="submit" class="btn btn-primary w-full">Verify email</button>
+		</form>
+		<p class="text-center mt-6 text-sm text-base-content/60">
+			If you didn't create this account, don't verify; just close this page.
+		</p>
+		@footer()
+	}
+}

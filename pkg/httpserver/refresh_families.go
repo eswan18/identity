@@ -2,7 +2,6 @@ package httpserver
 
 import (
 	"context"
-	"database/sql"
 	"encoding/binary"
 	"log"
 	"net/http"
@@ -39,7 +38,8 @@ const (
 	// presented again.
 	revokedReuseDetected revocationReason = "reuse_detected"
 	// revokedLogout: the user was signed out everywhere (password change or
-	// reset, account deactivation).
+	// reset, MFA enabled, account deactivation or deletion; see
+	// endCredentials).
 	revokedLogout revocationReason = "logout"
 	// revokedRevoked: revoked by its client at /oauth/revoke (RFC 7009).
 	revokedRevoked revocationReason = "revoked"
@@ -197,7 +197,7 @@ func (s *Server) revokeFamilyForReuse(ctx context.Context, client db.OauthClient
 // here). Otherwise (logout or /oauth/revoke landed mid-request) only the
 // unissued tokens are revoked, for the same reason as the presented one.
 func (s *Server) refuseLostRotation(ctx context.Context, w http.ResponseWriter, client db.OauthClient, presented, unissued string) {
-	spent, err := s.datastore.Q.GetTokenByRefreshTokenIncludingRevoked(ctx, sql.NullString{String: presented, Valid: true})
+	spent, err := s.datastore.Q.GetTokenByRefreshTokenIncludingRevoked(ctx, presented)
 	if err != nil {
 		log.Printf("[ERROR] handleRefreshTokenGrant: client %s: lost a rotation and could not look again at how the token was spent: %v",
 			client.ClientID, err)
@@ -212,7 +212,7 @@ func (s *Server) refuseLostRotation(ctx context.Context, w http.ResponseWriter, 
 		reason = revocationReason(spent.RevokedReason.String)
 	}
 	if _, revokeErr := s.datastore.Q.RevokeTokenByRefreshToken(ctx, db.RevokeTokenByRefreshTokenParams{
-		RefreshToken: sql.NullString{String: unissued, Valid: true},
+		RefreshToken: unissued,
 		Reason:       string(reason),
 	}); revokeErr != nil {
 		log.Printf("[ERROR] handleRefreshTokenGrant: client %s: failed to revoke unissued tokens after losing a rotation: %v",

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"html"
 	"log"
@@ -294,38 +295,48 @@ func (s *Server) HandleResetPasswordPost(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Atomically mark the token as used BEFORE updating the password. The WHERE
-	// clause guards against TOCTOU: if another request already consumed this
-	// token between the earlier lookup and now, the UPDATE affects 0 rows and
-	// we refuse to reset. Ordering matters — if we updated the password first
-	// and the mark-used write failed or raced, the token would remain valid and
-	// could reset the password again. Failing the reset when the user has to
-	// request a new token is strictly safer than allowing replay.
-	rowsAffected, err := s.datastore.Q.MarkPasswordResetTokenUsed(r.Context(), tokenHash)
-	if err != nil {
-		log.Printf("[ERROR] HandleResetPasswordPost: Failed to mark token as used: %v", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		s.renderResetPassword(w, r, views.ResetPasswordView{
-			Error: "An error occurred. Please try again.",
-			Token: token,
-		})
-		return
-	}
-	if rowsAffected == 0 {
+	// Mark the token used, set the new password and sign the user out
+	// everywhere, in one transaction: all of it happens or none of it does.
+	//
+	// Marking the token is the guard against replay: its WHERE clause makes it
+	// a compare-and-set, so if another request consumed this token between the
+	// earlier lookup and now, it affects 0 rows and we refuse to reset (the
+	// row lock makes a concurrent use of the same token wait for this one and
+	// then find it used). If anything later fails, the rollback leaves the
+	// token unused and the password unchanged, and the user can simply retry.
+	//
+	// A password reset is a credential change: end every session and MFA login
+	// challenge, every unexchanged authorization code, every token, and every
+	// other reset link (a second link mailed earlier must not reset the new
+	// password), same as HandleChangePasswordPost. There's no session tied to
+	// this request (the user isn't logged in during a reset), so there's no
+	// cookie to clear here.
+	errTokenSpent := errors.New("password reset token already used")
+	err = s.inTx(r.Context(), func(q *db.Queries) error {
+		rowsAffected, err := q.MarkPasswordResetTokenUsed(r.Context(), tokenHash)
+		if err != nil {
+			return fmt.Errorf("mark token used: %w", err)
+		}
+		if rowsAffected == 0 {
+			return errTokenSpent
+		}
+		if err := q.UpdateUserPasswordWithTimestamp(r.Context(), db.UpdateUserPasswordWithTimestampParams{
+			PasswordHash: passwordHash,
+			ID:           tokenRecord.UserID,
+		}); err != nil {
+			return fmt.Errorf("update password: %w", err)
+		}
+		return endCredentials(r.Context(), q, tokenRecord.UserID, signOutEverywhere)
+	})
+	if errors.Is(err, errTokenSpent) {
 		w.WriteHeader(http.StatusBadRequest)
 		s.renderResetPassword(w, r, views.ResetPasswordView{
 			Error: "This password reset link is invalid or has expired. Please request a new one.",
 		})
 		return
 	}
-
-	// Update password
-	err = s.datastore.Q.UpdateUserPasswordWithTimestamp(r.Context(), db.UpdateUserPasswordWithTimestampParams{
-		PasswordHash: passwordHash,
-		ID:           tokenRecord.UserID,
-	})
 	if err != nil {
-		log.Printf("[ERROR] HandleResetPasswordPost: Failed to update password: %v", err)
+		log.Printf("[ERROR] HandleResetPasswordPost: Failed to reset password: %v", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		s.renderResetPassword(w, r, views.ResetPasswordView{
 			Error: "An error occurred. Please try again.",
@@ -335,21 +346,6 @@ func (s *Server) HandleResetPasswordPost(w http.ResponseWriter, r *http.Request)
 	}
 
 	s.debugf("HandleResetPasswordPost: Password reset successfully for user %s", tokenRecord.Username)
-
-	// A password reset is a credential change: log the user out everywhere.
-	// Revoke all OAuth tokens and delete all sessions for this user, same as
-	// HandleChangePasswordPost and account deactivation do. There's no active
-	// session tied to this request (the user isn't logged in during a reset),
-	// so there's no cookie to clear here.
-	userIDNullable := uuid.NullUUID{UUID: tokenRecord.UserID, Valid: true}
-	if err := s.datastore.Q.RevokeAllUserTokens(r.Context(), db.RevokeAllUserTokensParams{UserID: userIDNullable, Reason: string(revokedLogout)}); err != nil {
-		log.Printf("[ERROR] HandleResetPasswordPost: Failed to revoke tokens: %v", err)
-		// Continue anyway - the password was already reset successfully.
-	}
-	if err := s.datastore.Q.DeleteAllUserSessions(r.Context(), tokenRecord.UserID); err != nil {
-		log.Printf("[ERROR] HandleResetPasswordPost: Failed to delete sessions: %v", err)
-		// Continue anyway - the password was already reset successfully.
-	}
 
 	// Redirect to login with success message
 	http.Redirect(w, r, "/oauth/login?password_reset=true", http.StatusFound)

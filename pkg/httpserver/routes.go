@@ -95,23 +95,25 @@ func (s *Server) registerRoutes() {
 		r.Get("/userinfo", s.HandleOauthUserInfo)
 		r.Post("/userinfo", s.HandleOauthUserInfo)
 		r.Get("/success", s.HandleSuccess)
-		// Email verification link (GET, single-use token in the query string).
-		r.Get("/verify-email", s.HandleVerifyEmail)
 		// Logout via GET is the OIDC RP-Initiated Logout redirect target: browsers
 		// navigate to end_session_endpoint, so there is no form to carry a token and
 		// GET is a safe method anyway. The POST form variant lives in the CSRF group.
 		r.Get("/logout", s.HandleLogout)
 
 		// Change avatar upload (POST only). Registered here, ahead of the CSRF
-		// group below, with its own explicit middleware chain - maxAvatarUploadBytes,
-		// THEN csrfMiddleware, THEN requireActiveUser - specifically so the
+		// group below, with its own explicit middleware chain - requireActiveUser,
+		// maxAvatarUploadBytes, THEN csrfMiddleware - specifically so the
 		// request-body size cap in maxAvatarUploadBytes takes effect before
 		// csrfMiddleware's r.FormValue call, which would otherwise trigger an
 		// unbounded multipart parse of this route's multipart/form-data body
 		// first. See maxAvatarUploadBytes in middleware.go for the full
 		// explanation. The GET variant has no body to bound, so it stays in the
 		// CSRF group below like every other account route.
-		r.With(s.maxAvatarUploadBytes, s.csrfMiddleware, s.requireActiveUser).
+		//
+		// requireActiveUser runs first of all: it reads only the session
+		// cookie, so a request from no one is refused before a byte of its
+		// body is parsed or any of the upload budget is spent on it.
+		r.With(s.requireActiveUser, s.maxAvatarUploadBytes, s.csrfMiddleware).
 			Post("/change-avatar", s.HandleChangeAvatarPost)
 
 		// --- Browser, session-cookie form endpoints (CSRF protected) ---
@@ -143,6 +145,10 @@ func (s *Server) registerRoutes() {
 			r.Post("/forgot-password", s.HandleForgotPasswordPost)
 			r.Get("/reset-password", s.HandleResetPasswordGet)
 			r.Post("/reset-password", s.HandleResetPasswordPost)
+			// Email verification: the emailed link (GET) shows a confirmation
+			// page; only its POST verifies (see HandleVerifyEmail).
+			r.Get("/verify-email", s.HandleVerifyEmail)
+			r.Post("/verify-email", s.HandleVerifyEmailPost)
 			// Username reminder
 			r.Get("/forgot-username", s.HandleForgotUsernameGet)
 			r.Post("/forgot-username", s.HandleForgotUsernamePost)

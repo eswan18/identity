@@ -57,7 +57,7 @@ func (q *Queries) ClientMayRequestResource(ctx context.Context, arg ClientMayReq
 const consumeAuthorizationCode = `-- name: ConsumeAuthorizationCode :execrows
 UPDATE oauth_authorization_codes
 SET consumed_at = now()
-WHERE code = $1 AND consumed_at IS NULL
+WHERE code = bearer_hash($1::text) AND consumed_at IS NULL
 `
 
 // Atomically consume an authorization code. Returns 1 if the code was consumed,
@@ -69,6 +69,29 @@ func (q *Queries) ConsumeAuthorizationCode(ctx context.Context, code string) (in
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const consumeVerificationToken = `-- name: ConsumeVerificationToken :one
+UPDATE auth_email_tokens
+SET used_at = now()
+WHERE token_hash = $1 AND token_type = 'verification'
+  AND used_at IS NULL AND expires_at > now()
+RETURNING user_id, email
+`
+
+type ConsumeVerificationTokenRow struct {
+	UserID uuid.UUID      `json:"user_id"`
+	Email  sql.NullString `json:"email"`
+}
+
+// Atomically spends a live verification token, returning whose it was and
+// the address it was sent to; no row if it was already used, expired or never
+// existed, so two clicks cannot both succeed.
+func (q *Queries) ConsumeVerificationToken(ctx context.Context, tokenHash string) (ConsumeVerificationTokenRow, error) {
+	row := q.db.QueryRowContext(ctx, consumeVerificationToken, tokenHash)
+	var i ConsumeVerificationTokenRow
+	err := row.Scan(&i.UserID, &i.Email)
+	return i, err
 }
 
 const countUsers = `-- name: CountUsers :one
@@ -141,23 +164,26 @@ func (q *Queries) CreateCIMDClient(ctx context.Context, arg CreateCIMDClientPara
 }
 
 const createEmailToken = `-- name: CreateEmailToken :exec
-INSERT INTO auth_email_tokens (user_id, token_hash, token_type, expires_at)
-VALUES ($1, $2, $3, $4)
+INSERT INTO auth_email_tokens (user_id, token_hash, token_type, expires_at, email)
+VALUES ($1, $2, $3, $4, $5)
 `
 
 type CreateEmailTokenParams struct {
-	UserID    uuid.UUID `json:"user_id"`
-	TokenHash string    `json:"token_hash"`
-	TokenType string    `json:"token_type"`
-	ExpiresAt time.Time `json:"expires_at"`
+	UserID    uuid.UUID      `json:"user_id"`
+	TokenHash string         `json:"token_hash"`
+	TokenType string         `json:"token_type"`
+	ExpiresAt time.Time      `json:"expires_at"`
+	Email     sql.NullString `json:"email"`
 }
 
+// email is the address the token is mailed to; verification requires it.
 func (q *Queries) CreateEmailToken(ctx context.Context, arg CreateEmailTokenParams) error {
 	_, err := q.db.ExecContext(ctx, createEmailToken,
 		arg.UserID,
 		arg.TokenHash,
 		arg.TokenType,
 		arg.ExpiresAt,
+		arg.Email,
 	)
 	return err
 }
@@ -186,14 +212,14 @@ func (q *Queries) CreateMFAEnrollmentPending(ctx context.Context, arg CreateMFAE
 
 const createMFAPending = `-- name: CreateMFAPending :exec
 INSERT INTO auth_mfa_pending (id, user_id, authorize_query, expires_at)
-VALUES ($1, $2, $3, $4)
+VALUES (bearer_hash($4::text), $1, $2, $3)
 `
 
 type CreateMFAPendingParams struct {
-	ID             string         `json:"id"`
 	UserID         uuid.UUID      `json:"user_id"`
 	AuthorizeQuery sql.NullString `json:"authorize_query"`
 	ExpiresAt      time.Time      `json:"expires_at"`
+	ID             string         `json:"id"`
 }
 
 // authorize_query is the original /oauth/authorize request's query string
@@ -201,10 +227,10 @@ type CreateMFAPendingParams struct {
 // no longer written or read; see migration 000013.
 func (q *Queries) CreateMFAPending(ctx context.Context, arg CreateMFAPendingParams) error {
 	_, err := q.db.ExecContext(ctx, createMFAPending,
-		arg.ID,
 		arg.UserID,
 		arg.AuthorizeQuery,
 		arg.ExpiresAt,
+		arg.ID,
 	)
 	return err
 }
@@ -329,17 +355,17 @@ func (q *Queries) CreatePasswordResetToken(ctx context.Context, arg CreatePasswo
 
 const createSession = `-- name: CreateSession :exec
 INSERT INTO auth_sessions (id, user_id, expires_at)
-VALUES ($1, $2, $3)
+VALUES (bearer_hash($3::text), $1, $2)
 `
 
 type CreateSessionParams struct {
-	ID        string    `json:"id"`
 	UserID    uuid.UUID `json:"user_id"`
 	ExpiresAt time.Time `json:"expires_at"`
+	ID        string    `json:"id"`
 }
 
 func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) error {
-	_, err := q.db.ExecContext(ctx, createSession, arg.ID, arg.UserID, arg.ExpiresAt)
+	_, err := q.db.ExecContext(ctx, createSession, arg.UserID, arg.ExpiresAt, arg.ID)
 	return err
 }
 
@@ -502,7 +528,7 @@ func (q *Queries) DeleteMFAEnrollmentPending(ctx context.Context, userID uuid.UU
 }
 
 const deleteMFAPending = `-- name: DeleteMFAPending :exec
-DELETE FROM auth_mfa_pending WHERE id = $1
+DELETE FROM auth_mfa_pending WHERE id = bearer_hash($1::text)
 `
 
 func (q *Queries) DeleteMFAPending(ctx context.Context, id string) error {
@@ -533,9 +559,29 @@ func (q *Queries) DeleteOAuthResource(ctx context.Context, uri string) (int64, e
 	return result.RowsAffected()
 }
 
+const deleteOtherUserSessions = `-- name: DeleteOtherUserSessions :exec
+DELETE FROM auth_sessions
+WHERE user_id = $1
+  AND id <> $2::text
+`
+
+type DeleteOtherUserSessionsParams struct {
+	UserID        uuid.UUID `json:"user_id"`
+	KeepSessionID string    `json:"keep_session_id"`
+}
+
+// Every session of one user except the one making the request, for a change
+// (enabling MFA) that should end every other browser but not this one.
+// keep_session_id is the id as the row stores it (from GetSession), not the
+// cookie's value.
+func (q *Queries) DeleteOtherUserSessions(ctx context.Context, arg DeleteOtherUserSessionsParams) error {
+	_, err := q.db.ExecContext(ctx, deleteOtherUserSessions, arg.UserID, arg.KeepSessionID)
+	return err
+}
+
 const deleteSession = `-- name: DeleteSession :exec
 DELETE FROM auth_sessions
-WHERE id = $1
+WHERE id = bearer_hash($1::text)
 `
 
 func (q *Queries) DeleteSession(ctx context.Context, id string) error {
@@ -552,6 +598,24 @@ WHERE client_id = $1
 // Codes issued to one client, for any user, and not yet exchanged.
 func (q *Queries) DeleteUnconsumedClientAuthorizationCodes(ctx context.Context, clientID uuid.UUID) (int64, error) {
 	result, err := q.db.ExecContext(ctx, deleteUnconsumedClientAuthorizationCodes, clientID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const deleteUnconsumedUserAuthorizationCodes = `-- name: DeleteUnconsumedUserAuthorizationCodes :execrows
+DELETE FROM oauth_authorization_codes
+WHERE user_id = $1
+  AND consumed_at IS NULL
+`
+
+// Codes issued to one user, for any client, and not yet exchanged. Run with
+// RevokeAllUserTokens when a credential changes or the account closes: a code
+// minted before the change could otherwise be redeemed after it, for a new
+// refresh-token family the revocation never saw. Returns how many.
+func (q *Queries) DeleteUnconsumedUserAuthorizationCodes(ctx context.Context, userID uuid.UUID) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteUnconsumedUserAuthorizationCodes, userID)
 	if err != nil {
 		return 0, err
 	}
@@ -631,6 +695,33 @@ func (q *Queries) DeleteUserEmailTokens(ctx context.Context, arg DeleteUserEmail
 	return err
 }
 
+const deleteUserMFAPending = `-- name: DeleteUserMFAPending :exec
+DELETE FROM auth_mfa_pending WHERE user_id = $1
+`
+
+// Every MFA login challenge one user has open: each is a password check
+// already passed, waiting only for a TOTP code. Deleted with the user's
+// sessions, so a challenge opened with the old password cannot become a
+// session after a password change.
+func (q *Queries) DeleteUserMFAPending(ctx context.Context, userID uuid.UUID) error {
+	_, err := q.db.ExecContext(ctx, deleteUserMFAPending, userID)
+	return err
+}
+
+const deleteUserPasswordResetTokens = `-- name: DeleteUserPasswordResetTokens :exec
+DELETE FROM auth_email_tokens
+WHERE user_id = $1
+  AND token_type = 'password_reset'
+`
+
+// Every password reset token one user holds, used or not. Run when the
+// password or the email address changes, so no link mailed before the change
+// (perhaps to an address the account no longer has) can reset it afterwards.
+func (q *Queries) DeleteUserPasswordResetTokens(ctx context.Context, userID uuid.UUID) error {
+	_, err := q.db.ExecContext(ctx, deleteUserPasswordResetTokens, userID)
+	return err
+}
+
 const disableMFA = `-- name: DisableMFA :exec
 UPDATE auth_users
 SET mfa_enabled = false, mfa_secret = NULL, mfa_verified_at = NULL, updated_at = now()
@@ -683,7 +774,7 @@ func (q *Queries) EraseUser(ctx context.Context, arg EraseUserParams) (int64, er
 const getAuthorizationCode = `-- name: GetAuthorizationCode :one
 SELECT code, user_id, client_id, redirect_uri, scope, code_challenge, code_challenge_method, expires_at, consumed_at, created_at, nonce, resource
 FROM oauth_authorization_codes
-WHERE code = $1
+WHERE code = bearer_hash($1::text)
 `
 
 func (q *Queries) GetAuthorizationCode(ctx context.Context, code string) (OauthAuthorizationCode, error) {
@@ -707,7 +798,7 @@ func (q *Queries) GetAuthorizationCode(ctx context.Context, code string) (OauthA
 }
 
 const getEmailToken = `-- name: GetEmailToken :one
-SELECT id, user_id, token_hash, token_type, expires_at, used_at, created_at FROM auth_email_tokens
+SELECT id, user_id, token_hash, token_type, expires_at, used_at, created_at, email FROM auth_email_tokens
 WHERE token_hash = $1 AND token_type = $2 AND expires_at > now() AND used_at IS NULL
 `
 
@@ -727,6 +818,7 @@ func (q *Queries) GetEmailToken(ctx context.Context, arg GetEmailTokenParams) (A
 		&i.ExpiresAt,
 		&i.UsedAt,
 		&i.CreatedAt,
+		&i.Email,
 	)
 	return i, err
 }
@@ -750,7 +842,7 @@ func (q *Queries) GetMFAEnrollmentPending(ctx context.Context, userID uuid.UUID)
 
 const getMFAPending = `-- name: GetMFAPending :one
 SELECT id, user_id, authorize_query, created_at, expires_at FROM auth_mfa_pending
-WHERE id = $1 AND expires_at > now()
+WHERE id = bearer_hash($1::text) AND expires_at > now()
 `
 
 type GetMFAPendingRow struct {
@@ -889,7 +981,7 @@ func (q *Queries) GetOAuthResourceByURI(ctx context.Context, uri string) (OauthR
 }
 
 const getPasswordResetTokenByHash = `-- name: GetPasswordResetTokenByHash :one
-SELECT et.id, et.user_id, et.token_hash, et.token_type, et.expires_at, et.used_at, et.created_at, u.id as uid, u.username, u.email, u.password_hash
+SELECT et.id, et.user_id, et.token_hash, et.token_type, et.expires_at, et.used_at, et.created_at, et.email, u.id as uid, u.username, u.email AS user_email, u.password_hash
 FROM auth_email_tokens et
 JOIN auth_users u ON et.user_id = u.id
 WHERE et.token_hash = $1
@@ -899,19 +991,23 @@ WHERE et.token_hash = $1
 `
 
 type GetPasswordResetTokenByHashRow struct {
-	ID           uuid.UUID    `json:"id"`
-	UserID       uuid.UUID    `json:"user_id"`
-	TokenHash    string       `json:"token_hash"`
-	TokenType    string       `json:"token_type"`
-	ExpiresAt    time.Time    `json:"expires_at"`
-	UsedAt       sql.NullTime `json:"used_at"`
-	CreatedAt    time.Time    `json:"created_at"`
-	Uid          uuid.UUID    `json:"uid"`
-	Username     string       `json:"username"`
-	Email        string       `json:"email"`
-	PasswordHash string       `json:"password_hash"`
+	ID           uuid.UUID      `json:"id"`
+	UserID       uuid.UUID      `json:"user_id"`
+	TokenHash    string         `json:"token_hash"`
+	TokenType    string         `json:"token_type"`
+	ExpiresAt    time.Time      `json:"expires_at"`
+	UsedAt       sql.NullTime   `json:"used_at"`
+	CreatedAt    time.Time      `json:"created_at"`
+	Email        sql.NullString `json:"email"`
+	Uid          uuid.UUID      `json:"uid"`
+	Username     string         `json:"username"`
+	UserEmail    string         `json:"user_email"`
+	PasswordHash string         `json:"password_hash"`
 }
 
+// u.email is aliased: auth_email_tokens has an email column of its own (the
+// address a token was sent to), and sqlc would otherwise name them Email and
+// Email_2.
 func (q *Queries) GetPasswordResetTokenByHash(ctx context.Context, tokenHash string) (GetPasswordResetTokenByHashRow, error) {
 	row := q.db.QueryRowContext(ctx, getPasswordResetTokenByHash, tokenHash)
 	var i GetPasswordResetTokenByHashRow
@@ -923,9 +1019,10 @@ func (q *Queries) GetPasswordResetTokenByHash(ctx context.Context, tokenHash str
 		&i.ExpiresAt,
 		&i.UsedAt,
 		&i.CreatedAt,
+		&i.Email,
 		&i.Uid,
 		&i.Username,
-		&i.Email,
+		&i.UserEmail,
 		&i.PasswordHash,
 	)
 	return i, err
@@ -934,7 +1031,7 @@ func (q *Queries) GetPasswordResetTokenByHash(ctx context.Context, tokenHash str
 const getSession = `-- name: GetSession :one
 SELECT id, user_id, expires_at, created_at
 FROM auth_sessions
-WHERE id = $1
+WHERE id = bearer_hash($1::text)
   AND expires_at > now()
 `
 
@@ -983,11 +1080,11 @@ func (q *Queries) GetTokenByAccessToken(ctx context.Context, accessToken sql.Nul
 const getTokenByRefreshToken = `-- name: GetTokenByRefreshToken :one
 SELECT id, access_token, refresh_token, user_id, client_id, scope, token_type, expires_at, refresh_expires_at, revoked_at, created_at, resource, family_id, revoked_reason
 FROM oauth_tokens
-WHERE refresh_token = $1
+WHERE refresh_token = bearer_hash($1::text)
   AND revoked_at IS NULL
 `
 
-func (q *Queries) GetTokenByRefreshToken(ctx context.Context, refreshToken sql.NullString) (OauthToken, error) {
+func (q *Queries) GetTokenByRefreshToken(ctx context.Context, refreshToken string) (OauthToken, error) {
 	row := q.db.QueryRowContext(ctx, getTokenByRefreshToken, refreshToken)
 	var i OauthToken
 	err := row.Scan(
@@ -1012,14 +1109,14 @@ func (q *Queries) GetTokenByRefreshToken(ctx context.Context, refreshToken sql.N
 const getTokenByRefreshTokenIncludingRevoked = `-- name: GetTokenByRefreshTokenIncludingRevoked :one
 SELECT id, access_token, refresh_token, user_id, client_id, scope, token_type, expires_at, refresh_expires_at, revoked_at, created_at, resource, family_id, revoked_reason
 FROM oauth_tokens
-WHERE refresh_token = $1
+WHERE refresh_token = bearer_hash($1::text)
 `
 
 // The refresh grant's lookup. Unlike GetTokenByRefreshToken it returns revoked
 // rows too, because how a refresh token died decides what presenting it again
 // means: one revoked because it was rotated is a replay (reuse detection), any
 // other is just dead.
-func (q *Queries) GetTokenByRefreshTokenIncludingRevoked(ctx context.Context, refreshToken sql.NullString) (OauthToken, error) {
+func (q *Queries) GetTokenByRefreshTokenIncludingRevoked(ctx context.Context, refreshToken string) (OauthToken, error) {
 	row := q.db.QueryRowContext(ctx, getTokenByRefreshTokenIncludingRevoked, refreshToken)
 	var i OauthToken
 	err := row.Scan(
@@ -1258,6 +1355,33 @@ func (q *Queries) GetUserMFAStatus(ctx context.Context, id uuid.UUID) (GetUserMF
 	return i, err
 }
 
+const getVerificationTokenView = `-- name: GetVerificationTokenView :one
+SELECT t.email AS token_email, u.username,
+       COALESCE(t.email = u.email, false)::boolean AS address_current
+FROM auth_email_tokens t
+JOIN auth_users u ON u.id = t.user_id
+WHERE t.token_hash = $1 AND t.token_type = 'verification'
+  AND t.expires_at > now() AND t.used_at IS NULL
+`
+
+type GetVerificationTokenViewRow struct {
+	TokenEmail     sql.NullString `json:"token_email"`
+	Username       string         `json:"username"`
+	AddressCurrent bool           `json:"address_current"`
+}
+
+// What the verification confirmation page shows: the address the link was
+// sent to and the account it would verify. Read-only; ConsumeVerificationToken
+// spends it.
+// address_current uses the same citext comparison SetEmailVerifiedForAddress
+// does, so the page and the POST never disagree about it.
+func (q *Queries) GetVerificationTokenView(ctx context.Context, tokenHash string) (GetVerificationTokenViewRow, error) {
+	row := q.db.QueryRowContext(ctx, getVerificationTokenView, tokenHash)
+	var i GetVerificationTokenViewRow
+	err := row.Scan(&i.TokenEmail, &i.Username, &i.AddressCurrent)
+	return i, err
+}
+
 const insertAuthorizationCode = `-- name: InsertAuthorizationCode :exec
 INSERT INTO oauth_authorization_codes (
   code,
@@ -1271,11 +1395,10 @@ INSERT INTO oauth_authorization_codes (
   nonce,
   resource
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+VALUES (bearer_hash($10::text), $1, $2, $3, $4, $5, $6, $7, $8, $9)
 `
 
 type InsertAuthorizationCodeParams struct {
-	Code                string         `json:"code"`
 	UserID              uuid.UUID      `json:"user_id"`
 	ClientID            uuid.UUID      `json:"client_id"`
 	RedirectUri         string         `json:"redirect_uri"`
@@ -1285,11 +1408,18 @@ type InsertAuthorizationCodeParams struct {
 	ExpiresAt           time.Time      `json:"expires_at"`
 	Nonce               sql.NullString `json:"nonce"`
 	Resource            sql.NullString `json:"resource"`
+	Code                string         `json:"code"`
 }
 
+// Bearer secrets -- authorization codes, refresh tokens, session IDs and
+// MFA-pending IDs -- are stored as bearer_hash(value) (migration 000018), so a
+// copy of the database cannot be used to act as anyone. Every query here takes
+// the raw value and hashes it itself; Go code never hashes. Any new query
+// that writes or looks up one of these columns must do the same, and a value
+// read back from such a column is a hash, never something to pass to another
+// of these queries.
 func (q *Queries) InsertAuthorizationCode(ctx context.Context, arg InsertAuthorizationCodeParams) error {
 	_, err := q.db.ExecContext(ctx, insertAuthorizationCode,
-		arg.Code,
 		arg.UserID,
 		arg.ClientID,
 		arg.RedirectUri,
@@ -1299,6 +1429,7 @@ func (q *Queries) InsertAuthorizationCode(ctx context.Context, arg InsertAuthori
 		arg.ExpiresAt,
 		arg.Nonce,
 		arg.Resource,
+		arg.Code,
 	)
 	return err
 }
@@ -1316,18 +1447,18 @@ INSERT INTO oauth_tokens (
   resource,
   family_id
 )
-VALUES ($1, $2, $3, $4, $5, COALESCE($8::text, 'bearer'), $6, $7, $9, $10)
+VALUES ($1, bearer_hash($7::text), $2, $3, $4, COALESCE($8::text, 'bearer'), $5, $6, $9, $10)
 RETURNING id, access_token, refresh_token, user_id, client_id, scope, token_type, expires_at, refresh_expires_at, revoked_at, created_at, resource, family_id, revoked_reason
 `
 
 type InsertTokenParams struct {
 	AccessToken      sql.NullString `json:"access_token"`
-	RefreshToken     sql.NullString `json:"refresh_token"`
 	UserID           uuid.NullUUID  `json:"user_id"`
 	ClientID         uuid.UUID      `json:"client_id"`
 	Scope            []string       `json:"scope"`
 	ExpiresAt        time.Time      `json:"expires_at"`
 	RefreshExpiresAt sql.NullTime   `json:"refresh_expires_at"`
+	RefreshToken     sql.NullString `json:"refresh_token"`
 	TokenType        sql.NullString `json:"token_type"`
 	Resource         sql.NullString `json:"resource"`
 	FamilyID         uuid.NullUUID  `json:"family_id"`
@@ -1339,12 +1470,12 @@ type InsertTokenParams struct {
 func (q *Queries) InsertToken(ctx context.Context, arg InsertTokenParams) (OauthToken, error) {
 	row := q.db.QueryRowContext(ctx, insertToken,
 		arg.AccessToken,
-		arg.RefreshToken,
 		arg.UserID,
 		arg.ClientID,
 		pq.Array(arg.Scope),
 		arg.ExpiresAt,
 		arg.RefreshExpiresAt,
+		arg.RefreshToken,
 		arg.TokenType,
 		arg.Resource,
 		arg.FamilyID,
@@ -1393,7 +1524,7 @@ INSERT INTO oauth_tokens (
 )
 SELECT
   $1::text,
-  $2::text,
+  bearer_hash($2::text),
   $3::uuid,
   $4::uuid,
   $5::text[],
@@ -2003,14 +2134,14 @@ func (q *Queries) RevokeTokenByAccessToken(ctx context.Context, arg RevokeTokenB
 const revokeTokenByRefreshToken = `-- name: RevokeTokenByRefreshToken :execrows
 UPDATE oauth_tokens
 SET revoked_at = now(),
-    revoked_reason = $2::text
-WHERE refresh_token = $1
+    revoked_reason = $1::text
+WHERE refresh_token = bearer_hash($2::text)
   AND revoked_at IS NULL
 `
 
 type RevokeTokenByRefreshTokenParams struct {
-	RefreshToken sql.NullString `json:"refresh_token"`
-	Reason       string         `json:"reason"`
+	Reason       string `json:"reason"`
+	RefreshToken string `json:"refresh_token"`
 }
 
 // Every revocation records why in revoked_reason (see revocationReason in
@@ -2018,7 +2149,7 @@ type RevokeTokenByRefreshTokenParams struct {
 // Returns 1 if the token was revoked, 0 if it was already revoked (or doesn't
 // exist). A refresh spends its token with RotateRefreshToken, not this.
 func (q *Queries) RevokeTokenByRefreshToken(ctx context.Context, arg RevokeTokenByRefreshTokenParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, revokeTokenByRefreshToken, arg.RefreshToken, arg.Reason)
+	result, err := q.db.ExecContext(ctx, revokeTokenByRefreshToken, arg.Reason, arg.RefreshToken)
 	if err != nil {
 		return 0, err
 	}
@@ -2077,14 +2208,14 @@ const rotateRefreshToken = `-- name: RotateRefreshToken :execrows
 UPDATE oauth_tokens
 SET revoked_at = now(),
     revoked_reason = 'rotated',
-    family_id = COALESCE(family_id, $2::uuid)
-WHERE refresh_token = $1
+    family_id = COALESCE(family_id, $1::uuid)
+WHERE refresh_token = bearer_hash($2::text)
   AND revoked_at IS NULL
 `
 
 type RotateRefreshTokenParams struct {
-	RefreshToken sql.NullString `json:"refresh_token"`
-	FamilyID     uuid.UUID      `json:"family_id"`
+	FamilyID     uuid.UUID `json:"family_id"`
+	RefreshToken string    `json:"refresh_token"`
 }
 
 // Atomically spend a refresh token on a refresh. Returns 1 if this call spent
@@ -2095,24 +2226,34 @@ type RotateRefreshTokenParams struct {
 // A row from before reuse detection has no family; it gets the one its
 // replacement was minted into, so replaying it later finds that family.
 func (q *Queries) RotateRefreshToken(ctx context.Context, arg RotateRefreshTokenParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, rotateRefreshToken, arg.RefreshToken, arg.FamilyID)
+	result, err := q.db.ExecContext(ctx, rotateRefreshToken, arg.FamilyID, arg.RefreshToken)
 	if err != nil {
 		return 0, err
 	}
 	return result.RowsAffected()
 }
 
-const setEmailVerified = `-- name: SetEmailVerified :exec
+const setEmailVerifiedForAddress = `-- name: SetEmailVerifiedForAddress :execrows
 
 UPDATE auth_users
 SET email_verified = true, email_verified_at = now(), updated_at = now()
-WHERE id = $1
+WHERE id = $1::uuid AND email = $2::citext
 `
 
+type SetEmailVerifiedForAddressParams struct {
+	UserID uuid.UUID `json:"user_id"`
+	Email  string    `json:"email"`
+}
+
 // Email verification queries
-func (q *Queries) SetEmailVerified(ctx context.Context, id uuid.UUID) error {
-	_, err := q.db.ExecContext(ctx, setEmailVerified, id)
-	return err
+// Marks the account's email verified only if it still holds the address the
+// verification token was sent to (migration 000019); 0 rows means it doesn't.
+func (q *Queries) SetEmailVerifiedForAddress(ctx context.Context, arg SetEmailVerifiedForAddressParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setEmailVerifiedForAddress, arg.UserID, arg.Email)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const updateCIMDClient = `-- name: UpdateCIMDClient :one

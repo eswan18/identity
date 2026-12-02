@@ -216,6 +216,13 @@ ON CONFLICT DO NOTHING;
 DELETE FROM oauth_client_resources
 WHERE client_id = $1 AND resource_id = $2;
 
+-- Bearer secrets -- authorization codes, refresh tokens, session IDs and
+-- MFA-pending IDs -- are stored as bearer_hash(value) (migration 000018), so a
+-- copy of the database cannot be used to act as anyone. Every query here takes
+-- the raw value and hashes it itself; Go code never hashes. Any new query
+-- that writes or looks up one of these columns must do the same, and a value
+-- read back from such a column is a hash, never something to pass to another
+-- of these queries.
 -- name: InsertAuthorizationCode :exec
 INSERT INTO oauth_authorization_codes (
   code,
@@ -229,12 +236,12 @@ INSERT INTO oauth_authorization_codes (
   nonce,
   resource
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10);
+VALUES (bearer_hash(sqlc.arg(code)::text), $1, $2, $3, $4, $5, $6, $7, $8, $9);
 
 -- name: GetAuthorizationCode :one
 SELECT *
 FROM oauth_authorization_codes
-WHERE code = $1;
+WHERE code = bearer_hash(sqlc.arg(code)::text);
 
 -- name: ConsumeAuthorizationCode :execrows
 -- Atomically consume an authorization code. Returns 1 if the code was consumed,
@@ -242,7 +249,7 @@ WHERE code = $1;
 -- count to prevent token issuance on a replayed code — see RFC 6749 §10.5.
 UPDATE oauth_authorization_codes
 SET consumed_at = now()
-WHERE code = $1 AND consumed_at IS NULL;
+WHERE code = bearer_hash(sqlc.arg(code)::text) AND consumed_at IS NULL;
 
 -- name: InsertToken :one
 -- family_id is the refresh-token family (lineage) the row belongs to: started
@@ -260,7 +267,7 @@ INSERT INTO oauth_tokens (
   resource,
   family_id
 )
-VALUES ($1, $2, $3, $4, $5, COALESCE(sqlc.narg(token_type)::text, 'bearer'), $6, $7, sqlc.narg(resource), sqlc.narg(family_id))
+VALUES ($1, bearer_hash(sqlc.narg(refresh_token)::text), $2, $3, $4, COALESCE(sqlc.narg(token_type)::text, 'bearer'), $5, $6, sqlc.narg(resource), sqlc.narg(family_id))
 RETURNING *;
 
 -- name: InsertTokenIfConsented :one
@@ -298,7 +305,7 @@ INSERT INTO oauth_tokens (
 )
 SELECT
   sqlc.narg(access_token)::text,
-  sqlc.narg(refresh_token)::text,
+  bearer_hash(sqlc.narg(refresh_token)::text),
   sqlc.arg(user_id)::uuid,
   sqlc.arg(client_id)::uuid,
   sqlc.arg(scope)::text[],
@@ -320,7 +327,7 @@ WHERE access_token = $1
 -- name: GetTokenByRefreshToken :one
 SELECT *
 FROM oauth_tokens
-WHERE refresh_token = $1
+WHERE refresh_token = bearer_hash(sqlc.arg(refresh_token)::text)
   AND revoked_at IS NULL;
 
 -- name: GetTokenByRefreshTokenIncludingRevoked :one
@@ -330,7 +337,7 @@ WHERE refresh_token = $1
 -- other is just dead.
 SELECT *
 FROM oauth_tokens
-WHERE refresh_token = $1;
+WHERE refresh_token = bearer_hash(sqlc.arg(refresh_token)::text);
 
 -- name: RotateRefreshToken :execrows
 -- Atomically spend a refresh token on a refresh. Returns 1 if this call spent
@@ -344,7 +351,7 @@ UPDATE oauth_tokens
 SET revoked_at = now(),
     revoked_reason = 'rotated',
     family_id = COALESCE(family_id, sqlc.arg(family_id)::uuid)
-WHERE refresh_token = $1
+WHERE refresh_token = bearer_hash(sqlc.arg(refresh_token)::text)
   AND revoked_at IS NULL;
 
 -- name: RevokeTokenFamily :execrows
@@ -364,7 +371,7 @@ WHERE family_id = sqlc.arg(family_id)::uuid
 UPDATE oauth_tokens
 SET revoked_at = now(),
     revoked_reason = sqlc.arg(reason)::text
-WHERE refresh_token = $1
+WHERE refresh_token = bearer_hash(sqlc.arg(refresh_token)::text)
   AND revoked_at IS NULL;
 
 -- name: RevokeTokenByAccessToken :exec
@@ -383,21 +390,30 @@ WHERE user_id = $1
 
 -- name: CreateSession :exec
 INSERT INTO auth_sessions (id, user_id, expires_at)
-VALUES ($1, $2, $3);
+VALUES (bearer_hash(sqlc.arg(id)::text), $1, $2);
 
 -- name: GetSession :one
 SELECT *
 FROM auth_sessions
-WHERE id = $1
+WHERE id = bearer_hash(sqlc.arg(id)::text)
   AND expires_at > now();
 
 -- name: DeleteSession :exec
 DELETE FROM auth_sessions
-WHERE id = $1;
+WHERE id = bearer_hash(sqlc.arg(id)::text);
 
 -- name: DeleteAllUserSessions :exec
 DELETE FROM auth_sessions
 WHERE user_id = $1;
+
+-- name: DeleteOtherUserSessions :exec
+-- Every session of one user except the one making the request, for a change
+-- (enabling MFA) that should end every other browser but not this one.
+-- keep_session_id is the id as the row stores it (from GetSession), not the
+-- cookie's value.
+DELETE FROM auth_sessions
+WHERE user_id = sqlc.arg(user_id)
+  AND id <> sqlc.arg(keep_session_id)::text;
 
 -- name: UpdateUserPasswordWithTimestamp :exec
 UPDATE auth_users
@@ -507,14 +523,21 @@ WHERE id = $1;
 -- (NULL outside an OAuth flow). The table's older per-parameter columns are
 -- no longer written or read; see migration 000013.
 INSERT INTO auth_mfa_pending (id, user_id, authorize_query, expires_at)
-VALUES ($1, $2, $3, $4);
+VALUES (bearer_hash(sqlc.arg(id)::text), $1, $2, $3);
 
 -- name: GetMFAPending :one
 SELECT id, user_id, authorize_query, created_at, expires_at FROM auth_mfa_pending
-WHERE id = $1 AND expires_at > now();
+WHERE id = bearer_hash(sqlc.arg(id)::text) AND expires_at > now();
 
 -- name: DeleteMFAPending :exec
-DELETE FROM auth_mfa_pending WHERE id = $1;
+DELETE FROM auth_mfa_pending WHERE id = bearer_hash(sqlc.arg(id)::text);
+
+-- name: DeleteUserMFAPending :exec
+-- Every MFA login challenge one user has open: each is a password check
+-- already passed, waiting only for a TOTP code. Deleted with the user's
+-- sessions, so a challenge opened with the old password cannot become a
+-- session after a password change.
+DELETE FROM auth_mfa_pending WHERE user_id = $1;
 
 -- name: DeleteExpiredMFAPending :exec
 DELETE FROM auth_mfa_pending WHERE expires_at <= now();
@@ -541,14 +564,40 @@ DELETE FROM auth_mfa_enrollment_pending WHERE expires_at <= now();
 
 -- Email verification queries
 
--- name: SetEmailVerified :exec
+-- name: SetEmailVerifiedForAddress :execrows
+-- Marks the account's email verified only if it still holds the address the
+-- verification token was sent to (migration 000019); 0 rows means it doesn't.
 UPDATE auth_users
 SET email_verified = true, email_verified_at = now(), updated_at = now()
-WHERE id = $1;
+WHERE id = sqlc.arg(user_id)::uuid AND email = sqlc.arg(email)::citext;
 
 -- name: CreateEmailToken :exec
-INSERT INTO auth_email_tokens (user_id, token_hash, token_type, expires_at)
-VALUES ($1, $2, $3, $4);
+-- email is the address the token is mailed to; verification requires it.
+INSERT INTO auth_email_tokens (user_id, token_hash, token_type, expires_at, email)
+VALUES ($1, $2, $3, $4, sqlc.narg(email));
+
+-- name: GetVerificationTokenView :one
+-- What the verification confirmation page shows: the address the link was
+-- sent to and the account it would verify. Read-only; ConsumeVerificationToken
+-- spends it.
+-- address_current uses the same citext comparison SetEmailVerifiedForAddress
+-- does, so the page and the POST never disagree about it.
+SELECT t.email AS token_email, u.username,
+       COALESCE(t.email = u.email, false)::boolean AS address_current
+FROM auth_email_tokens t
+JOIN auth_users u ON u.id = t.user_id
+WHERE t.token_hash = $1 AND t.token_type = 'verification'
+  AND t.expires_at > now() AND t.used_at IS NULL;
+
+-- name: ConsumeVerificationToken :one
+-- Atomically spends a live verification token, returning whose it was and
+-- the address it was sent to; no row if it was already used, expired or never
+-- existed, so two clicks cannot both succeed.
+UPDATE auth_email_tokens
+SET used_at = now()
+WHERE token_hash = $1 AND token_type = 'verification'
+  AND used_at IS NULL AND expires_at > now()
+RETURNING user_id, email;
 
 -- name: GetEmailToken :one
 SELECT * FROM auth_email_tokens
@@ -570,7 +619,10 @@ INSERT INTO auth_email_tokens (user_id, token_hash, token_type, expires_at)
 VALUES ($1, $2, 'password_reset', $3);
 
 -- name: GetPasswordResetTokenByHash :one
-SELECT et.*, u.id as uid, u.username, u.email, u.password_hash
+-- u.email is aliased: auth_email_tokens has an email column of its own (the
+-- address a token was sent to), and sqlc would otherwise name them Email and
+-- Email_2.
+SELECT et.*, u.id as uid, u.username, u.email AS user_email, u.password_hash
 FROM auth_email_tokens et
 JOIN auth_users u ON et.user_id = u.id
 WHERE et.token_hash = $1
@@ -586,6 +638,14 @@ WHERE et.token_hash = $1
 UPDATE auth_email_tokens
 SET used_at = now()
 WHERE token_hash = $1 AND token_type = 'password_reset' AND used_at IS NULL;
+
+-- name: DeleteUserPasswordResetTokens :exec
+-- Every password reset token one user holds, used or not. Run when the
+-- password or the email address changes, so no link mailed before the change
+-- (perhaps to an address the account no longer has) can reset it afterwards.
+DELETE FROM auth_email_tokens
+WHERE user_id = $1
+  AND token_type = 'password_reset';
 
 -- name: DeleteExpiredPasswordResetTokens :exec
 DELETE FROM auth_email_tokens
@@ -749,6 +809,15 @@ SET revoked_at = now(),
 WHERE user_id = sqlc.arg(user_id)::uuid
   AND client_id = sqlc.arg(client_id)
   AND revoked_at IS NULL;
+
+-- name: DeleteUnconsumedUserAuthorizationCodes :execrows
+-- Codes issued to one user, for any client, and not yet exchanged. Run with
+-- RevokeAllUserTokens when a credential changes or the account closes: a code
+-- minted before the change could otherwise be redeemed after it, for a new
+-- refresh-token family the revocation never saw. Returns how many.
+DELETE FROM oauth_authorization_codes
+WHERE user_id = sqlc.arg(user_id)
+  AND consumed_at IS NULL;
 
 -- name: DeleteUnconsumedUserClientAuthorizationCodes :execrows
 -- Codes issued to one user for one client and not yet exchanged, so one in

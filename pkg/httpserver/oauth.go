@@ -224,6 +224,31 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	// The account must still be open, and its password unchanged since the
+	// code was issued. A password change deletes the user's unexchanged codes
+	// (endCredentials), but only those committed when its delete runs: a code
+	// whose insert began before the change's transaction and committed after
+	// that delete slips past it. Its created_at is earlier than the new
+	// password_changed_at (both are the database's now(), so they share a
+	// clock), and this refuses it. Not covered: a code inserted after the
+	// change's transaction began, by a request that still saw a session the
+	// uncommitted transaction was deleting, and committed after the delete.
+	// Without the active check a deactivated user's code failed later, as a
+	// server_error, when token generation could not find the user.
+	codeUser, err := s.datastore.Q.GetUserByIDIncludingInactive(r.Context(), authCode.UserID)
+	if err != nil {
+		s.writeTokenError(w, "server_error", "Failed to verify user status")
+		return
+	}
+	if !codeUser.IsActive {
+		s.writeTokenError(w, "invalid_grant", "Account deactivated")
+		return
+	}
+	if codeUser.PasswordChangedAt.Valid && authCode.CreatedAt.Before(codeUser.PasswordChangedAt.Time) {
+		s.writeTokenError(w, "invalid_grant", "Authorization code was issued before the password changed")
+		return
+	}
+
 	// The resource was resolved at authorize time and recorded on the code.
 	// A resource parameter here is optional and may only repeat it (RFC 8707
 	// §2.2). Checked before the code is consumed, like the checks above, so a
@@ -329,7 +354,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 
 	// Look up the token by refresh token, revoked or not: how a revoked token
 	// died decides what presenting it again means.
-	token, err := s.datastore.Q.GetTokenByRefreshTokenIncludingRevoked(r.Context(), sql.NullString{String: refreshToken, Valid: true})
+	token, err := s.datastore.Q.GetTokenByRefreshTokenIncludingRevoked(r.Context(), refreshToken)
 	if err != nil {
 		code, description := lookupFailure(err, "refresh token")
 		s.writeTokenError(w, code, description)
@@ -440,12 +465,12 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 	// family revocation had looked, and survive it. No transaction needed, and
 	// no round trip added.
 	rowsAffected, err := s.datastore.Q.RotateRefreshToken(r.Context(), db.RotateRefreshTokenParams{
-		RefreshToken: sql.NullString{String: refreshToken, Valid: true},
+		RefreshToken: refreshToken,
 		FamilyID:     family,
 	})
 	if err != nil {
 		if _, revokeErr := s.datastore.Q.RevokeTokenByRefreshToken(r.Context(), db.RevokeTokenByRefreshTokenParams{
-			RefreshToken: sql.NullString{String: tokens.RefreshToken, Valid: true},
+			RefreshToken: tokens.RefreshToken,
 			Reason:       string(revokedRevoked),
 		}); revokeErr != nil {
 			log.Printf("[ERROR] handleRefreshTokenGrant: client %s: failed to revoke unissued tokens: %v", client.ClientID, revokeErr)
@@ -896,7 +921,7 @@ func (s *Server) publicClientID(ctx context.Context, id uuid.UUID) (string, erro
 // introspectAccessToken, a non-nil error means the answer is unknown, not
 // inactive, and the caller reports a server error.
 func (s *Server) introspectRefreshToken(ctx context.Context, token string) (map[string]interface{}, error) {
-	dbToken, err := s.datastore.Q.GetTokenByRefreshToken(ctx, sql.NullString{String: token, Valid: true})
+	dbToken, err := s.datastore.Q.GetTokenByRefreshToken(ctx, token)
 	if err != nil {
 		return map[string]interface{}{"active": false}, nil
 	}
@@ -1038,7 +1063,7 @@ func (s *Server) revokeAccessTokenByLookupIfOwned(ctx context.Context, accessTok
 // belongs to clientID. If the token isn't found, or belongs to a different client, this is a
 // silent no-op — the caller still returns 200 OK per RFC 7009.
 func (s *Server) revokeRefreshTokenIfOwnedByClient(ctx context.Context, token string, clientID uuid.UUID) {
-	dbToken, err := s.datastore.Q.GetTokenByRefreshToken(ctx, sql.NullString{String: token, Valid: true})
+	dbToken, err := s.datastore.Q.GetTokenByRefreshToken(ctx, token)
 	if err != nil {
 		// Not found (or already revoked) — nothing to do.
 		return
@@ -1053,7 +1078,7 @@ func (s *Server) revokeRefreshTokenIfOwnedByClient(ctx context.Context, token st
 	// The reason is "revoked", not "rotated": presenting this token again later
 	// is refused, but is not reuse and revokes nothing else.
 	_, _ = s.datastore.Q.RevokeTokenByRefreshToken(ctx, db.RevokeTokenByRefreshTokenParams{
-		RefreshToken: sql.NullString{String: token, Valid: true},
+		RefreshToken: token,
 		Reason:       string(revokedRevoked),
 	})
 }
@@ -1096,7 +1121,7 @@ func (s *Server) getSessionFromCookie(r *http.Request) (Session, error) {
 	}
 
 	return Session{
-		ID:        session.ID,
+		ID:        cookie.Value, // the bearer value; the row holds only its hash
 		UserID:    session.UserID,
 		ExpiresAt: session.ExpiresAt,
 	}, nil

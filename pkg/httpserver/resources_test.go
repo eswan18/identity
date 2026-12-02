@@ -77,7 +77,7 @@ func (s *OAuthFlowSuite) tokenRowResource(datastore *store.Store, refreshToken s
 	s.T().Helper()
 	var resource sql.NullString
 	s.Require().NoError(datastore.DB.QueryRowContext(s.T().Context(),
-		`SELECT resource FROM oauth_tokens WHERE refresh_token = $1`, refreshToken).Scan(&resource))
+		`SELECT resource FROM oauth_tokens WHERE refresh_token = bearer_hash($1)`, refreshToken).Scan(&resource))
 	return resource
 }
 

@@ -80,6 +80,9 @@ func New(config *config.Config, datastore *store.Store, emailSender email.Sender
 		rateLimitMiddleware(protocolLimitStore, protocolRateLimitPerMinute(config)),
 		rateLimitMiddleware(rateLimitStore, generalRateLimitPerMinute),
 	))
+	// Bound request bodies before any middleware or handler parses one; see
+	// limitRequestBody.
+	r.Use(limitRequestBody)
 
 	jwtGen, err := jwt.NewGenerator(
 		config.JWTPrivateKey,

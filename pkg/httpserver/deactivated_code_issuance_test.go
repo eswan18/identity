@@ -13,15 +13,15 @@ import (
 // A deactivated user must not obtain an authorization code from either
 // code-minting path.
 //
-// The precondition is reachable because deactivation deletes only the session
-// that performed it (HandleDeactivateAccountPost calls DeleteSession with the
-// request's own cookie, not DeleteAllUserSessions), so a session on another
-// device survives. HandleOauthAuthorize has always refused such a user;
+// Deactivation now deletes every session the user has (endCredentials), but a
+// deactivated user can still sign in -- that is how they reach the reactivate
+// button -- so a session belonging to a deactivated user is an ordinary state.
+// HandleOauthAuthorize has always refused such a user;
 // HandleConsentPost never checked, because the is-active check lived inline in
 // authorize rather than in the shared validation the two supposedly agreed on.
 //
-// Both tests deactivate the account directly, standing in for a session that was
-// established before deactivation.
+// Both tests deactivate the account directly, which leaves the session they
+// signed in with: it stands in for a deactivated user's own session.
 
 func (s *OAuthFlowSuite) mustDeactivatedUserClient() (*http.Client, db.OauthClient, StateAndCodeVerifier) {
 	s.T().Helper()

@@ -62,14 +62,14 @@ func (s *OAuthFlowSuite) TestExpiryCleanup_DeletesExpiredRows() {
 	})
 	s.Require().NoError(err)
 
-	s.assertRowCount("auth_mfa_pending", "id = $1", mfaPendingID, 1)
+	s.assertRowCount("auth_mfa_pending", "id = bearer_hash($1)", mfaPendingID, 1)
 	s.assertRowCount("auth_mfa_enrollment_pending", "user_id = $1", user.ID, 1)
 	s.assertRowCount("auth_email_tokens", "user_id = $1", user.ID, 2)
 
 	err = s.server.runExpiryCleanup(ctx)
 	s.NoError(err)
 
-	s.assertRowCount("auth_mfa_pending", "id = $1", mfaPendingID, 0)
+	s.assertRowCount("auth_mfa_pending", "id = bearer_hash($1)", mfaPendingID, 0)
 	s.assertRowCount("auth_mfa_enrollment_pending", "user_id = $1", user.ID, 0)
 	s.assertRowCount("auth_email_tokens", "user_id = $1", user.ID, 0)
 }
@@ -104,14 +104,14 @@ func (s *OAuthFlowSuite) TestExpiryCleanup_DeletesExpiredSessions() {
 	})
 	s.Require().NoError(err)
 
-	s.assertRowCount("auth_sessions", "id = $1", expiredSessionID, 1)
-	s.assertRowCount("auth_sessions", "id = $1", activeSessionID, 1)
+	s.assertRowCount("auth_sessions", "id = bearer_hash($1)", expiredSessionID, 1)
+	s.assertRowCount("auth_sessions", "id = bearer_hash($1)", activeSessionID, 1)
 
 	err = s.server.runExpiryCleanup(ctx)
 	s.NoError(err)
 
-	s.assertRowCount("auth_sessions", "id = $1", expiredSessionID, 0)
-	s.assertRowCount("auth_sessions", "id = $1", activeSessionID, 1)
+	s.assertRowCount("auth_sessions", "id = bearer_hash($1)", expiredSessionID, 0)
+	s.assertRowCount("auth_sessions", "id = bearer_hash($1)", activeSessionID, 1)
 }
 
 // TestExpiryCleanup_DeletesDeadAuthorizationCodes covers the oauth_authorization_codes
@@ -176,16 +176,16 @@ func (s *OAuthFlowSuite) TestExpiryCleanup_DeletesDeadAuthorizationCodes() {
 	})
 	s.Require().NoError(err)
 
-	s.assertRowCount("oauth_authorization_codes", "code = $1", expiredCode, 1)
-	s.assertRowCount("oauth_authorization_codes", "code = $1", consumedCode, 1)
-	s.assertRowCount("oauth_authorization_codes", "code = $1", freshCode, 1)
+	s.assertRowCount("oauth_authorization_codes", "code = bearer_hash($1)", expiredCode, 1)
+	s.assertRowCount("oauth_authorization_codes", "code = bearer_hash($1)", consumedCode, 1)
+	s.assertRowCount("oauth_authorization_codes", "code = bearer_hash($1)", freshCode, 1)
 
 	err = s.server.runExpiryCleanup(ctx)
 	s.NoError(err)
 
-	s.assertRowCount("oauth_authorization_codes", "code = $1", expiredCode, 0)
-	s.assertRowCount("oauth_authorization_codes", "code = $1", consumedCode, 0)
-	s.assertRowCount("oauth_authorization_codes", "code = $1", freshCode, 1)
+	s.assertRowCount("oauth_authorization_codes", "code = bearer_hash($1)", expiredCode, 0)
+	s.assertRowCount("oauth_authorization_codes", "code = bearer_hash($1)", consumedCode, 0)
+	s.assertRowCount("oauth_authorization_codes", "code = bearer_hash($1)", freshCode, 1)
 }
 
 // TestExpiryCleanup_DeletesDeadTokensOnly covers the oauth_tokens sweep
@@ -215,10 +215,17 @@ func (s *OAuthFlowSuite) TestExpiryCleanup_DeletesDeadTokensOnly() {
 	past := time.Now().Add(-1 * time.Hour)
 	future := time.Now().Add(1 * time.Hour)
 
-	insert := func(refreshExpiresAt sql.NullTime) db.OauthToken {
+	// The row stores a hash of the refresh token (migration 000018), so the
+	// raw value is kept alongside it for the queries that look a token up.
+	type insertedToken struct {
+		db.OauthToken
+		raw string
+	}
+	insert := func(refreshExpiresAt sql.NullTime) insertedToken {
+		raw := s.mustGenerateAlphanumericString(32)
 		tok, err := s.datastore.Q.InsertToken(ctx, db.InsertTokenParams{
 			AccessToken:      sql.NullString{String: s.mustGenerateAlphanumericString(32), Valid: true},
-			RefreshToken:     sql.NullString{String: s.mustGenerateAlphanumericString(32), Valid: true},
+			RefreshToken:     sql.NullString{String: raw, Valid: true},
 			UserID:           userID,
 			ClientID:         client.ID,
 			Scope:            []string{"openid"},
@@ -226,7 +233,7 @@ func (s *OAuthFlowSuite) TestExpiryCleanup_DeletesDeadTokensOnly() {
 			RefreshExpiresAt: refreshExpiresAt,
 		})
 		s.Require().NoError(err)
-		return tok
+		return insertedToken{tok, raw}
 	}
 
 	// (a) Revoked -- must be deleted regardless of expiry.
@@ -270,11 +277,11 @@ func (s *OAuthFlowSuite) TestExpiryCleanup_DeletesDeadTokensOnly() {
 
 	// (f) Rotated (spent by a refresh) while its refresh token has not expired --
 	// must survive: presenting it again is how reuse is detected.
-	rotate := func(tok db.OauthToken) {
+	rotate := func(tok insertedToken) {
 		family, err := newFamilyID()
 		s.Require().NoError(err)
 		n, err := s.datastore.Q.RotateRefreshToken(ctx, db.RotateRefreshTokenParams{
-			RefreshToken: tok.RefreshToken,
+			RefreshToken: tok.raw,
 			FamilyID:     family,
 		})
 		s.Require().NoError(err)
@@ -292,7 +299,7 @@ func (s *OAuthFlowSuite) TestExpiryCleanup_DeletesDeadTokensOnly() {
 	// revoked: must be deleted.
 	reuseRevoked := insert(sql.NullTime{Time: future, Valid: true})
 	_, err = s.datastore.Q.RevokeTokenByRefreshToken(ctx, db.RevokeTokenByRefreshTokenParams{
-		RefreshToken: reuseRevoked.RefreshToken,
+		RefreshToken: reuseRevoked.raw,
 		Reason:       string(revokedReuseDetected),
 	})
 	s.Require().NoError(err)

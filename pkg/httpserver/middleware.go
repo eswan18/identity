@@ -3,9 +3,11 @@ package httpserver
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/eswan18/identity/pkg/avatar"
 	"github.com/eswan18/identity/pkg/db"
+	"github.com/eswan18/identity/pkg/membudget"
 )
 
 // userCtxKey is the unexported context key under which the authenticated user is
@@ -105,14 +107,82 @@ func (s *Server) requireUserWith(next http.Handler, lookup func(*http.Request) (
 // leaves it comfortably room (see avatar.MaxAvatarRequestBodySize). If the
 // body exceeds the limit, ParseMultipartForm returns an error and we respond
 // immediately with 413, before the CSRF check or the handler ever run.
+//
+// It runs after requireActiveUser (see routes.go), so an anonymous request is
+// turned away before its body is read at all, and it holds a slot of
+// avatarUploads for the whole upload: a signed-in user can still make the
+// server hold up to MaxAvatarRequestBodySize of form values plus the file it
+// reads, and slow uploads can hold that for the read timeout, so only a few
+// may do so at once. File parts beyond avatarUploadMemory spool to disk.
 func (s *Server) maxAvatarUploadBytes(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		release, err := avatarUploads.Acquire(avatarUploadCost)
+		if err != nil {
+			s.renderError(w, http.StatusServiceUnavailable, "Server Busy",
+				"Too many uploads are in progress. Please try again in a moment.", "")
+			return
+		}
+		defer release()
 		r.Body = http.MaxBytesReader(w, r.Body, avatar.MaxAvatarRequestBodySize)
-		if err := r.ParseMultipartForm(avatar.MaxAvatarRequestBodySize); err != nil {
+		if err := r.ParseMultipartForm(avatarUploadMemory); err != nil {
 			s.renderError(w, http.StatusRequestEntityTooLarge, "File Too Large",
 				"The file you uploaded is too large. Maximum upload size is 5MB.", "")
 			return
 		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// avatarUploadMemory is how much of an upload's file parts ParseMultipartForm
+// keeps in memory; the rest goes to a temporary file, which net/http removes
+// when the request ends.
+const avatarUploadMemory = 1 << 20
+
+// avatarUploadCost is what one in-flight upload may hold in memory: up to the
+// whole capped body as non-file form values (ParseMultipartForm keeps those in
+// memory regardless of avatarUploadMemory), plus the file read into memory
+// for resizing, plus the spooled part's in-memory share.
+const avatarUploadCost = avatar.MaxAvatarRequestBodySize + avatar.MaxAvatarSize + avatarUploadMemory
+
+// avatarUploads admits two uploads at a time. It is separate from
+// membudget.Default so that slow uploads cannot starve sign-ins; the image
+// decode that follows still draws on membudget.Default. Its total is part of
+// the sizing in membudget.Total's comment.
+var avatarUploads = membudget.New(2*avatarUploadCost, 10*time.Second)
+
+// maxRequestBodyBytes caps every request body except the avatar upload's.
+// Every other body this server accepts is a short form or a small JSON
+// document; the largest (admin user creation) is well under 1KiB.
+const maxRequestBodyBytes = 64 << 10
+
+// avatarUploadPath is the one route whose body may exceed
+// maxRequestBodyBytes; maxAvatarUploadBytes bounds it instead.
+const avatarUploadPath = "/oauth/change-avatar"
+
+// limitRequestBody bounds request bodies before anything parses them.
+//
+// Without it, the first r.FormValue on a multipart/form-data request --
+// csrfMiddleware's, or the token, introspection, revocation and userinfo
+// handlers' -- runs ParseMultipartForm with Go's default 32MB memory limit
+// plus 10MB of non-file values, holding tens of megabytes per request.
+// A script can supply its own CSRF cookie and field, so that much is
+// reachable with no account, and a handful of concurrent requests exceeded
+// the pod's memory limit.
+//
+// A body that declares itself too large is refused with 413 up front; one
+// that does not (chunked) is wrapped in http.MaxBytesReader, so a parse stops
+// at the cap and the request then fails its CSRF or parameter checks.
+func limitRequestBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == avatarUploadPath {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.ContentLength > maxRequestBodyBytes {
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 		next.ServeHTTP(w, r)
 	})
 }
