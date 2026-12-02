@@ -430,7 +430,7 @@ func (s *OAuthFlowSuite) TestCodeFromPreviousReleaseGetsClientDefault() {
 	code := s.mustCodeFor(httpClient, authorizeQueryWithResource(client, "openid", scv))
 
 	_, err := s.datastore.DB.ExecContext(s.T().Context(),
-		`UPDATE oauth_authorization_codes SET resource = NULL WHERE code = $1`, code)
+		`UPDATE oauth_authorization_codes SET resource = NULL WHERE code = bearer_hash($1)`, code)
 	s.Require().NoError(err)
 
 	status, body := s.postTokenForm(exchangeForm(client, code, scv, nil))

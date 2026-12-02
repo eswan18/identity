@@ -75,8 +75,7 @@ func (s *OAuthFlowSuite) requireInvalidGrant(client db.OauthClient, refreshToken
 // tokenRow reads the row for a refresh token, revoked or not.
 func (s *OAuthFlowSuite) tokenRow(refreshToken string) db.OauthToken {
 	s.T().Helper()
-	row, err := s.datastore.Q.GetTokenByRefreshTokenIncludingRevoked(s.T().Context(),
-		sql.NullString{String: refreshToken, Valid: true})
+	row, err := s.datastore.Q.GetTokenByRefreshTokenIncludingRevoked(s.T().Context(), refreshToken)
 	s.Require().NoError(err)
 	return row
 }
@@ -254,7 +253,7 @@ func (s *OAuthFlowSuite) TestRefreshTokenRevokedOtherwiseIsNotReuse() {
 			name: "revoked before reasons were recorded (NULL reason)",
 			kill: func(_ db.OauthClient, refreshToken string) {
 				_, err := s.datastore.DB.ExecContext(s.T().Context(),
-					`UPDATE oauth_tokens SET revoked_at = now() WHERE refresh_token = $1`, refreshToken)
+					`UPDATE oauth_tokens SET revoked_at = now() WHERE refresh_token = bearer_hash($1)`, refreshToken)
 				s.Require().NoError(err)
 			},
 		},
@@ -262,7 +261,7 @@ func (s *OAuthFlowSuite) TestRefreshTokenRevokedOtherwiseIsNotReuse() {
 			name: "already revoked for reuse",
 			kill: func(_ db.OauthClient, refreshToken string) {
 				_, err := s.datastore.Q.RevokeTokenByRefreshToken(s.T().Context(), db.RevokeTokenByRefreshTokenParams{
-					RefreshToken: sql.NullString{String: refreshToken, Valid: true},
+					RefreshToken: refreshToken,
 					Reason:       string(revokedReuseDetected),
 				})
 				s.Require().NoError(err)
@@ -273,7 +272,7 @@ func (s *OAuthFlowSuite) TestRefreshTokenRevokedOtherwiseIsNotReuse() {
 			expired: true,
 			kill: func(_ db.OauthClient, refreshToken string) {
 				n, err := s.datastore.Q.RotateRefreshToken(s.T().Context(), db.RotateRefreshTokenParams{
-					RefreshToken: sql.NullString{String: refreshToken, Valid: true},
+					RefreshToken: refreshToken,
 					FamilyID:     s.tokenRow(refreshToken).FamilyID.UUID,
 				})
 				s.Require().NoError(err)
@@ -401,7 +400,7 @@ func (s *OAuthFlowSuite) TestLostRotation() {
 		presented := s.mustInsertRefreshToken(client, user.ID, family, future)
 		winners := s.mustInsertRefreshToken(client, user.ID, family, future)
 		_, err := s.datastore.Q.RotateRefreshToken(s.T().Context(), db.RotateRefreshTokenParams{
-			RefreshToken: sql.NullString{String: presented, Valid: true},
+			RefreshToken: presented,
 			FamilyID:     family.UUID,
 		})
 		s.Require().NoError(err)
@@ -422,7 +421,7 @@ func (s *OAuthFlowSuite) TestLostRotation() {
 		presented := s.mustInsertRefreshToken(client, user.ID, family, future)
 		bystander := s.mustInsertRefreshToken(client, user.ID, family, future)
 		_, err := s.datastore.Q.RevokeTokenByRefreshToken(s.T().Context(), db.RevokeTokenByRefreshTokenParams{
-			RefreshToken: sql.NullString{String: presented, Valid: true},
+			RefreshToken: presented,
 			Reason:       string(revokedLogout),
 		})
 		s.Require().NoError(err)
@@ -476,7 +475,7 @@ func (s *OAuthFlowSuite) TestFamilyAbsoluteLifetime() {
 		client, user := s.mustRefreshClientAndUser(false)
 		refreshToken := s.mustInsertRefreshToken(client, user.ID, uuid.NullUUID{}, future)
 		_, err := s.datastore.DB.ExecContext(s.T().Context(),
-			`UPDATE oauth_tokens SET created_at = now() - interval '91 days' WHERE refresh_token = $1`, refreshToken)
+			`UPDATE oauth_tokens SET created_at = now() - interval '91 days' WHERE refresh_token = bearer_hash($1)`, refreshToken)
 		s.Require().NoError(err)
 
 		s.requireInvalidGrant(client, refreshToken, "refreshing a pre-family token issued 91 days ago")
