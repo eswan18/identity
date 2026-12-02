@@ -19,7 +19,15 @@ import (
 // half of a login in progress: the holder cannot complete it without a valid
 // TOTP code, but they can spend the account's attempt budget and destroy the
 // pending row, so it does not belong in access logs either.
-var sensitiveQueryParams = []string{"token", "pending"}
+//
+// The rest are OAuth and login secrets that belong in a POST body, but the
+// handlers read them with r.FormValue, which also accepts them from the query
+// string; a client that sends one there must not get it written to the log.
+var sensitiveQueryParams = []string{
+	"token", "pending",
+	"client_secret", "code", "code_verifier", "refresh_token", "access_token",
+	"id_token_hint", "password",
+}
 
 // requestLoggingMiddleware is a thin replacement for chi's middleware.Logger. chi's
 // default logger logs the full request URI -- including the raw query string --
