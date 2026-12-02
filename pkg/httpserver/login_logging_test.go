@@ -88,13 +88,36 @@ func TestRedactedRequestPath_RedactsOAuthSecrets(t *testing.T) {
 		if strings.Contains(got, "s3cret-value") {
 			t.Errorf("%s leaked into the access log: %q", key, got)
 		}
-		if !strings.Contains(got, key+"=REDACTED") || !strings.Contains(got, "grant_type=x") {
-			t.Errorf("%s: want the key kept as REDACTED and other params preserved, got %q", key, got)
+		if got != "/oauth/token?REDACTED=REDACTED&grant_type=x" {
+			t.Errorf("%s: want it logged as REDACTED=REDACTED and grant_type preserved, got %q", key, got)
+		}
+	}
+
+	// A key outside the allow-list is not logged by name either: a bare key
+	// can be the secret itself (a password pasted into the URL).
+	u, _ := url.Parse("/oauth/login?hunter2&client_id=a")
+	if got := redactedRequestPath(u); strings.Contains(got, "hunter2") {
+		t.Errorf("an unknown key's name leaked: %q", got)
+	}
+
+	// The path is logged escaped: a decoded %0A would end the log line and
+	// let the request forge the next one.
+	u, err := url.Parse("/oauth/login%0A[fake]%20GET%20/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, got := range []string{redactedRequestPath(u), func() string {
+		v := *u
+		v.RawQuery = "client_id=a"
+		return redactedRequestPath(&v)
+	}()} {
+		if strings.ContainsAny(got, "\n\r ") {
+			t.Errorf("a decoded path reached the log: %q", got)
 		}
 	}
 
 	// Repeated keys are all redacted.
-	u, _ := url.Parse("/oauth/token?password=one&password=two")
+	u, _ = url.Parse("/oauth/token?password=one&password=two")
 	if got := redactedRequestPath(u); strings.Contains(got, "one") || strings.Contains(got, "two") {
 		t.Errorf("a repeated secret key leaked: %q", got)
 	}

@@ -90,33 +90,41 @@ func (s *Server) debugf(format string, args ...any) {
 	log.Printf("[DEBUG] "+format, args...)
 }
 
-// redactedRequestPath returns the request path and query string with the value of
-// every query parameter not in loggableQueryParams replaced by "REDACTED"; the keys
-// themselves are kept. A query with only loggable parameters is returned unmodified;
+// redactedRequestPath returns the request path and query string for the access log.
+//
+// The path is the escaped form (u.EscapedPath), never the decoded u.Path: a decoded
+// %0A would end the log line, letting a request forge the next one.
+//
+// Every query parameter not in loggableQueryParams is logged as REDACTED=REDACTED,
+// its name included: a bare key can itself be a secret (a password pasted as
+// "?hunter2"). A query with only loggable parameters is returned unmodified;
 // otherwise it is re-serialized via url.Values.Encode, which reorders and re-escapes
 // parameters. A query string that does not parse (Go skips such pairs, so a secret in
 // one would otherwise pass through unseen) is redacted whole.
 func redactedRequestPath(u *url.URL) string {
+	path := u.EscapedPath()
 	if u.RawQuery == "" {
-		return u.Path
+		return path
 	}
 
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return u.Path + "?REDACTED"
+		return path + "?REDACTED"
 	}
+	out := url.Values{}
 	redacted := false
 	for key, values := range q {
 		if loggableQueryParams[key] {
+			out[key] = values
 			continue
 		}
-		for i := range values {
-			values[i] = "REDACTED"
+		for range values {
+			out.Add("REDACTED", "REDACTED")
 		}
 		redacted = true
 	}
 	if !redacted {
-		return u.Path + "?" + u.RawQuery
+		return path + "?" + u.RawQuery
 	}
-	return u.Path + "?" + q.Encode()
+	return path + "?" + out.Encode()
 }
