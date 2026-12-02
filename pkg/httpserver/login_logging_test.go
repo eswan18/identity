@@ -73,10 +73,13 @@ func TestValidateCredentials_DoesNotLogTypedUsername(t *testing.T) {
 
 // TestRedactedRequestPath_RedactsOAuthSecrets: r.FormValue reads the query
 // string too, so a client that sends a secret as a query parameter must not
-// get it written to the access log.
+// get it written to the access log. Redaction is by allow-list, so every form
+// field name, and a name no form has yet, is redacted.
 func TestRedactedRequestPath_RedactsOAuthSecrets(t *testing.T) {
 	for _, key := range []string{"client_secret", "code", "code_verifier", "refresh_token",
-		"access_token", "id_token_hint", "password", "token", "pending"} {
+		"access_token", "id_token_hint", "password", "token", "pending",
+		"current_password", "new_password", "confirm_password", "username", "new_username",
+		"email", "new_email", "login_hint", "authorize_query", "some_future_field"} {
 		u, err := url.Parse("/oauth/token?grant_type=x&" + key + "=s3cret-value")
 		if err != nil {
 			t.Fatal(err)
@@ -88,5 +91,25 @@ func TestRedactedRequestPath_RedactsOAuthSecrets(t *testing.T) {
 		if !strings.Contains(got, key+"=REDACTED") || !strings.Contains(got, "grant_type=x") {
 			t.Errorf("%s: want the key kept as REDACTED and other params preserved, got %q", key, got)
 		}
+	}
+
+	// Repeated keys are all redacted.
+	u, _ := url.Parse("/oauth/token?password=one&password=two")
+	if got := redactedRequestPath(u); strings.Contains(got, "one") || strings.Contains(got, "two") {
+		t.Errorf("a repeated secret key leaked: %q", got)
+	}
+
+	// A query Go cannot parse skips the bad pair, so a secret in it would go
+	// unseen; such a query is redacted whole.
+	u, _ = url.Parse("/oauth/reset-password?token=s3cret-value;x=1")
+	if got := redactedRequestPath(u); strings.Contains(got, "s3cret-value") {
+		t.Errorf("an unparseable query leaked its secret: %q", got)
+	}
+
+	// The allow-listed OAuth parameters stay readable.
+	raw := "/oauth/authorize?client_id=app&redirect_uri=https%3A%2F%2Fapp%2Fcb&response_type=code&scope=openid&state=xyz&prompt=consent&error=access_denied"
+	u, _ = url.Parse(raw)
+	if got := redactedRequestPath(u); got != raw {
+		t.Errorf("allow-listed params should be logged unchanged: got %q, want %q", got, raw)
 	}
 }

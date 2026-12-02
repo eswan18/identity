@@ -38,9 +38,9 @@ func TestRedactedRequestPath_RedactsToken(t *testing.T) {
 			wantNot: secretToken,
 		},
 		{
-			name:    "token redacted alongside other params, which are preserved",
-			rawURL:  "/oauth/reset-password?foo=bar&token=" + secretToken,
-			wantHas: "foo=bar",
+			name:    "token redacted alongside allow-listed params, which are preserved",
+			rawURL:  "/oauth/reset-password?client_id=bar&token=" + secretToken,
+			wantHas: "client_id=bar",
 			wantNot: secretToken,
 		},
 		{
