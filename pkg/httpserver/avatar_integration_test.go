@@ -198,7 +198,7 @@ func (s *AvatarFlowSuite) csrfTokenFromJar(client *http.Client) string {
 	u, err := url.Parse("http://localhost:8081/")
 	s.Require().NoError(err)
 	for _, c := range client.Jar.Cookies(u) {
-		if c.Name == csrfCookieName {
+		if c.Name == csrfCookieBase {
 			return c.Value
 		}
 	}

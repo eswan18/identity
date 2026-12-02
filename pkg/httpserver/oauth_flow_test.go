@@ -341,7 +341,7 @@ func (s *OAuthFlowSuite) TestPasswordChangeUpdatesPasswordChangedAt() {
 	// since a password change revokes all sessions for the user.
 	var sessionCookieValue string
 	for _, c := range jar.Cookies(&url.URL{Scheme: "http", Host: "localhost:8080"}) {
-		if c.Name == "session_id" {
+		if c.Name == sessionCookieBase {
 			sessionCookieValue = c.Value
 		}
 	}

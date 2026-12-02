@@ -1085,7 +1085,7 @@ func (s *Server) extractJTIFromToken(token string) string {
 // getSessionFromCookie checks if the user is authenticated via session cookie.
 // Returns (session, true) if authenticated, (nil Session, false) otherwise.
 func (s *Server) getSessionFromCookie(r *http.Request) (Session, error) {
-	cookie, err := r.Cookie("session_id")
+	cookie, err := r.Cookie(s.sessionCookieName())
 	if err != nil {
 		return Session{}, fmt.Errorf("failed to get session from cookie: %w", err)
 	}

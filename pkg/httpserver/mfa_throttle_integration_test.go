@@ -89,7 +89,7 @@ func (s *OAuthFlowSuite) TestMFAAttemptsAreThrottledPerAccount() {
 	s.Require().Contains(resp.Header.Get("Location"), "mfa_throttled",
 		"a correct code must be refused while the account is over budget")
 	for _, c := range resp.Cookies() {
-		if c.Name == "session_id" && c.Value != "" {
+		if c.Name == sessionCookieBase && c.Value != "" {
 			s.Fail("session issued while over budget",
 				"the throttle must stop verification, not merely change the error text")
 		}

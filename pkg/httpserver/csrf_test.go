@@ -27,7 +27,7 @@ func newCSRFFormPost(cookieToken, formToken string) *http.Request {
 	req := httptest.NewRequest(http.MethodPost, "/oauth/change-password", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	if cookieToken != "" {
-		req.AddCookie(&http.Cookie{Name: csrfCookieName, Value: cookieToken})
+		req.AddCookie(&http.Cookie{Name: csrfCookieBase, Value: cookieToken})
 	}
 	return req
 }
@@ -146,7 +146,7 @@ func TestEnsureCSRFToken_SetsCookieWhenAbsent(t *testing.T) {
 		t.Fatal("expected a non-empty token when none present")
 	}
 	cookies := rec.Result().Cookies()
-	if len(cookies) != 1 || cookies[0].Name != csrfCookieName || cookies[0].Value != tok {
+	if len(cookies) != 1 || cookies[0].Name != csrfCookieBase || cookies[0].Value != tok {
 		t.Fatalf("expected csrf_token cookie set to %q, got %+v", tok, cookies)
 	}
 	if !cookies[0].HttpOnly {
@@ -155,7 +155,7 @@ func TestEnsureCSRFToken_SetsCookieWhenAbsent(t *testing.T) {
 
 	// Present -> reuse, no new Set-Cookie.
 	req2 := httptest.NewRequest(http.MethodGet, "/oauth/login", nil)
-	req2.AddCookie(&http.Cookie{Name: csrfCookieName, Value: "existing-token"})
+	req2.AddCookie(&http.Cookie{Name: csrfCookieBase, Value: "existing-token"})
 	rec2 := httptest.NewRecorder()
 	tok2 := s.ensureCSRFToken(rec2, req2)
 	if tok2 != "existing-token" {

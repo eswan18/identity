@@ -279,7 +279,7 @@ func (s *Server) HandleSuccess(w http.ResponseWriter, r *http.Request) {
 // @Router       /logout [post]
 func (s *Server) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	// Get the session cookie
-	cookie, err := r.Cookie("session_id")
+	cookie, err := r.Cookie(s.sessionCookieName())
 	if err == nil && cookie.Value != "" {
 		// Delete the session from the database
 		if err := s.datastore.Q.DeleteSession(r.Context(), cookie.Value); err != nil {
@@ -289,15 +289,7 @@ func (s *Server) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Clear the session cookie by setting it to expire immediately
-	http.SetCookie(w, &http.Cookie{
-		Name:     "session_id",
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   s.isSecureContext(),
-		SameSite: http.SameSiteLaxMode,
-	})
+	s.clearSessionCookie(w)
 
 	// Redirect to post_logout_redirect_uri if provided and valid, otherwise to login page.
 	// Per OIDC RP-Initiated Logout, the URI must be validated against the client's

@@ -7,12 +7,9 @@ import (
 	"net/http"
 )
 
-// csrfCookieName is the name of the double-submit CSRF cookie and the matching
-// hidden form field.
-const csrfCookieName = "csrf_token"
-
 // csrfFormField is the form field (and hidden <input> name) that carries the CSRF
-// token back on state-changing submits. It intentionally matches the cookie name.
+// token back on state-changing submits. It matches the cookie's base name; over
+// HTTPS the cookie itself is __Host-csrf_token (see Server.csrfCookieName).
 const csrfFormField = "csrf_token"
 
 // csrfTokenBytes is the number of random bytes in a CSRF token before encoding.
@@ -27,7 +24,8 @@ func generateCSRFToken() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// setCSRFCookie writes the csrf_token cookie. It mirrors the session cookie's flags:
+// setCSRFCookie writes the CSRF cookie (csrf_token, or __Host-csrf_token over
+// HTTPS; see cookieName). It mirrors the session cookie's flags:
 // HttpOnly (the server renders the hidden field, so JS never needs to read it),
 // SameSite=Lax, and Secure gated on isSecureContext (see server.go) so it is only
 // marked Secure when the service is actually reached over HTTPS. It is a session
@@ -35,7 +33,7 @@ func generateCSRFToken() (string, error) {
 // browser flows (e.g. login -> mfa) for the life of the browser session.
 func (s *Server) setCSRFCookie(w http.ResponseWriter, token string) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     csrfCookieName,
+		Name:     s.csrfCookieName(),
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
@@ -53,7 +51,7 @@ func (s *Server) setCSRFCookie(w http.ResponseWriter, token string) {
 // rendering one form page (e.g. /oauth/login) remains valid for a later form on a
 // different page in the same session (e.g. /oauth/mfa, /oauth/account-settings).
 func (s *Server) ensureCSRFToken(w http.ResponseWriter, r *http.Request) string {
-	if cookie, err := r.Cookie(csrfCookieName); err == nil && cookie.Value != "" {
+	if cookie, err := r.Cookie(s.csrfCookieName()); err == nil && cookie.Value != "" {
 		return cookie.Value
 	}
 	token, err := generateCSRFToken()
@@ -85,7 +83,7 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		cookie, err := r.Cookie(csrfCookieName)
+		cookie, err := r.Cookie(s.csrfCookieName())
 		if err != nil || cookie.Value == "" {
 			s.renderError(w, http.StatusForbidden, "Invalid Request",
 				"Your session could not be verified (missing CSRF token). Please reload the page and try again.", "")

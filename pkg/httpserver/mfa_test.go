@@ -455,7 +455,7 @@ func (s *OAuthFlowSuite) TestMFADoubleSubmitPreservesContext() {
 	s.Equal(client.ClientID, loc1.Query().Get("client_id"))
 	var hasSession bool
 	for _, c := range resp.Cookies() {
-		if c.Name == "session_id" && c.Value != "" {
+		if c.Name == sessionCookieBase && c.Value != "" {
 			hasSession = true
 		}
 	}

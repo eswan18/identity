@@ -187,15 +187,7 @@ func (s *Server) HandleDeleteAccountPost(w http.ResponseWriter, r *http.Request)
 	if err := s.datastore.Q.DeleteAllUserSessions(r.Context(), user.ID); err != nil {
 		log.Printf("[ERROR] HandleDeleteAccountPost: delete sessions: %v", err)
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     "session_id",
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   s.isSecureContext(),
-		SameSite: http.SameSiteLaxMode,
-	})
+	s.clearSessionCookie(w)
 
 	s.debugf("HandleDeleteAccountPost: user %s scheduled for deletion", user.Username)
 

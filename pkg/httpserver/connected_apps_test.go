@@ -175,7 +175,7 @@ func TestConnectedAppsDisconnect_RequiresCSRF(t *testing.T) {
 	form := url.Values{"client": {uuid.NewString()}, "confirm": {"yes"}}
 	req := httptest.NewRequest(http.MethodPost, "/oauth/connected-apps/disconnect", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.AddCookie(&http.Cookie{Name: "session_id", Value: "whatever"})
+	req.AddCookie(&http.Cookie{Name: sessionCookieBase, Value: "whatever"})
 	rec := httptest.NewRecorder()
 	s.router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
