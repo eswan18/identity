@@ -17,6 +17,7 @@ import (
 
 	"github.com/eswan18/identity/pkg/auth"
 	"github.com/eswan18/identity/pkg/db"
+	"github.com/eswan18/identity/pkg/redirecturi"
 	"github.com/eswan18/identity/pkg/views"
 	"github.com/google/uuid"
 )
@@ -100,6 +101,17 @@ func (s *Server) HandleOauthAuthorize(w http.ResponseWriter, r *http.Request) {
 	// redirect_uri validation, PKCE, resource and scope checks, the session
 	// (so login and MFA) and the active-account check -- has already run for
 	// it exactly as for any other client.
+	//
+	// Neither shortcut -- trust or a remembered consent -- applies to a
+	// redirect to a private-use URI scheme or a loopback address: any app on
+	// the device can claim those, so the request may come from one
+	// impersonating the client, and a code issued without the user doing
+	// anything would go to it (redirecturi.NeedsUserInteraction). Those always
+	// get the consent screen.
+	if redirecturi.NeedsUserInteraction(p.RedirectURI) {
+		http.Redirect(w, r, request.consentURL(), http.StatusFound)
+		return
+	}
 	if !client.Trusted {
 		consent, err := s.datastore.Q.GetUserConsent(r.Context(), db.GetUserConsentParams{
 			UserID:   session.UserID,
@@ -1253,11 +1265,13 @@ func (s *Server) HandleConsentGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A trusted client has no consent screen. The authorize endpoint never
-	// sends one here, but a request that arrives anyway (an old link, a
+	// A trusted client has no consent screen, unless its redirect needs the
+	// user's interaction (see redirecturi.NeedsUserInteraction and the
+	// authorize endpoint's phase 4). The authorize endpoint never sends any
+	// other trusted request here, but one that arrives anyway (an old link, a
 	// hand-typed URL) goes back to authorize, which issues the code after the
 	// same checks.
-	if client.Trusted {
+	if client.Trusted && !redirecturi.NeedsUserInteraction(p.RedirectURI) {
 		http.Redirect(w, r, request.authorizeURL(), http.StatusFound)
 		return
 	}
@@ -1339,9 +1353,10 @@ func (s *Server) HandleConsentPost(w http.ResponseWriter, r *http.Request) {
 
 	// Store consent, for this resource only. Never for a trusted client:
 	// its consent is implied, and a row would only be noise (the Connected
-	// Apps page ignores it anyway). A POST for one is not reachable from the
-	// screen, which a trusted client never gets, but is harmless: the checks
-	// above are the authorize endpoint's.
+	// Apps page ignores it anyway). A trusted client reaches the screen only
+	// for a redirect that needs the user's interaction, and a remembered
+	// consent would not spare it the next time anyway; any other POST for one
+	// is harmless: the checks above are the authorize endpoint's.
 	if !client.Trusted {
 		err = s.datastore.Q.UpsertUserConsent(r.Context(), db.UpsertUserConsentParams{
 			UserID:   session.UserID,

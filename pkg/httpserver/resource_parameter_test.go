@@ -443,7 +443,11 @@ func (s *OAuthFlowSuite) TestCodeFromPreviousReleaseGetsClientDefault() {
 func (s *OAuthFlowSuite) TestConsentRememberedPerResource() {
 	a := s.mustRegisterResource(s.randomResourceURI(), "A", map[string]string{"x:read": "Read A"})
 	b := s.mustRegisterResource(s.randomResourceURI(), "B", map[string]string{"x:read": "Read B"})
-	httpClient, client := s.mustLoginAndGetAuthorizeClient(s.resourceClientParams("x:read"))
+	params := s.resourceClientParams("x:read")
+	// A remembered consent applies only to web redirects (see
+	// TestConsentNotRememberedForNativeRedirect).
+	params.RedirectUris = []string{"https://app.example.com/callback"}
+	httpClient, client := s.mustLoginAndGetAuthorizeClient(params)
 	s.mustAllowResources(client, a, b)
 	scv := s.mustCreateStateAndCodeVerifier()
 

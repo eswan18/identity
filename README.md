@@ -348,6 +348,14 @@ account").
 **What trusted changes, and nothing else:**
 
 - It **skips the consent screen**. Consent is implied; no consent row is written.
+  The exception is a redirect to a **private-use URI scheme** (a native app's
+  `footstrike://…`) or a loopback address: any app on the device can claim
+  those, so a request naming one may come from an impersonator, and identity
+  shows the consent screen for it every time rather than send a code with no
+  interaction (RFC 8252 §8.6). A trusted native app therefore shows one
+  approval tap per sign-in; prefer an `https` claimed (universal-link)
+  redirect, which skips it. The same rule makes a *remembered* consent for any
+  client apply only to `https` redirects.
 - It is **not listed on Connected Apps**, and cannot be disconnected there.
 
 Everything else is exactly as for any other client: login, MFA, redirect-URI

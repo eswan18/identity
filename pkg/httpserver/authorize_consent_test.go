@@ -453,6 +453,61 @@ func (s *OAuthFlowSuite) TestConsentRemembered() {
 	httpClient, client := s.mustLoginAndGetAuthorizeClient(db.CreateOAuthClientParams{
 		ClientID:        "consent-remember-client",
 		Name:            "Consent Remember App",
+		RedirectUris:    []string{"https://app.example.com/callback"},
+		AllowedScopes:   []string{"openid", "profile", "email"},
+		IsConfidential:  false,
+		DefaultResource: testResource("test-audience"),
+	})
+	scv := s.mustCreateStateAndCodeVerifier()
+
+	// First: approve consent
+	resp, err := csrfPostFormLogin(s.T(), httpClient, "http://localhost:8080/oauth/consent", url.Values{
+		"decision": {"allow"},
+		"authorize_query": {url.Values{
+			"client_id":             {client.ClientID},
+			"redirect_uri":          {"https://app.example.com/callback"},
+			"response_type":         {"code"},
+			"scope":                 {"openid profile email"},
+			"state":                 {scv.State},
+			"code_challenge":        {scv.CodeChallenge},
+			"code_challenge_method": {scv.CodeChallengeMethod},
+		}.Encode()},
+	})
+	s.Require().NoError(err)
+	defer resp.Body.Close()
+	s.Require().Equal(http.StatusFound, resp.StatusCode)
+
+	// Second: authorize again with same scopes — should skip consent
+	scv2 := s.mustCreateStateAndCodeVerifier()
+	query := url.Values{
+		"client_id":             {client.ClientID},
+		"redirect_uri":          {"https://app.example.com/callback"},
+		"response_type":         {"code"},
+		"scope":                 {"openid profile email"},
+		"state":                 {scv2.State},
+		"code_challenge":        {scv2.CodeChallenge},
+		"code_challenge_method": {scv2.CodeChallengeMethod},
+	}
+	resp, err = httpClient.Get("http://localhost:8080/oauth/authorize?" + query.Encode())
+	s.Require().NoError(err)
+	defer resp.Body.Close()
+
+	// Should go directly to client with code (consent remembered)
+	s.Equal(http.StatusFound, resp.StatusCode)
+	location, err := url.Parse(resp.Header.Get("Location"))
+	s.Require().NoError(err)
+	s.Equal("/callback", location.Path, "should redirect to client, not consent page")
+	s.NotEmpty(location.Query().Get("code"), "should have authorization code")
+}
+
+// TestConsentNotRememberedForNativeRedirect: a remembered consent does not
+// send a code to a loopback (or private-use scheme) redirect silently; any
+// local program can listen there, so the user decides each time
+// (redirecturi.NeedsUserInteraction).
+func (s *OAuthFlowSuite) TestConsentNotRememberedForNativeRedirect() {
+	httpClient, client := s.mustLoginAndGetAuthorizeClient(db.CreateOAuthClientParams{
+		ClientID:        "consent-native-client",
+		Name:            "Consent Native App",
 		RedirectUris:    []string{"http://localhost:8080/callback"},
 		AllowedScopes:   []string{"openid", "profile", "email"},
 		IsConfidential:  false,
@@ -492,12 +547,12 @@ func (s *OAuthFlowSuite) TestConsentRemembered() {
 	s.Require().NoError(err)
 	defer resp.Body.Close()
 
-	// Should go directly to client with code (consent remembered)
+	// Back to the consent screen, not to the client with a code.
 	s.Equal(http.StatusFound, resp.StatusCode)
 	location, err := url.Parse(resp.Header.Get("Location"))
 	s.Require().NoError(err)
-	s.Equal("/callback", location.Path, "should redirect to client, not consent page")
-	s.NotEmpty(location.Query().Get("code"), "should have authorization code")
+	s.Equal("/oauth/consent", location.Path, "a loopback redirect must get the consent screen again")
+	s.Empty(location.Query().Get("code"))
 }
 
 func (s *OAuthFlowSuite) TestConsentRePromptedForNewScopes() {

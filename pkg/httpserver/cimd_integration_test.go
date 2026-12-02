@@ -178,11 +178,13 @@ func (s *OAuthFlowSuite) TestCIMDClaudeCodeFlow() {
 	refreshed := s.mustRefreshAt(testBaseURL, clientID, body["refresh_token"].(string))
 	s.Equal(`["`+resource.Uri+`"]`, s.accessTokenRawAud(refreshed.AccessToken))
 
-	// Consent is remembered for (user, client, resource): the next sign-in,
-	// on another ephemeral port, goes straight back with a code.
+	// A loopback redirect is answered only after the user decides, every
+	// time: any local program can listen on a loopback port, so a remembered
+	// consent must not send a code there silently
+	// (redirecturi.NeedsUserInteraction). The next sign-in, on another
+	// ephemeral port, shows the consent screen again.
 	scv = s.mustCreateStateAndCodeVerifier()
-	again := s.get(browser, testBaseURL+"/oauth/authorize?"+cimdAuthorizeQuery(clientID, "http://127.0.0.1:61000/callback", scope, scv, resource.Uri))
-	s.NotEmpty(s.requireRedirectTo(again, "http://127.0.0.1:61000/callback").Get("code"))
+	s.requireConsentRedirect(s.get(browser, testBaseURL+"/oauth/authorize?"+cimdAuthorizeQuery(clientID, "http://127.0.0.1:61000/callback", scope, scv, resource.Uri)))
 
 	// But not for another resource.
 	other := s.mustRegisterSensibilityLikeResource()

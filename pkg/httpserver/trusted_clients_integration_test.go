@@ -289,3 +289,32 @@ func (s *OAuthFlowSuite) TestTrustedClient_WildcardAndLoopbackRedirectsMintNothi
 	resp := s.get(browser, testBaseURL+"/oauth/authorize?"+authorizeQueryFor(client.ClientID, exact, "openid", scv, nil))
 	s.requireCode(resp)
 }
+
+// TestTrustedClient_NativeRedirectStillGetsConsent: a trusted app whose
+// redirect is a private-use URI scheme (a native app's) is not answered
+// silently. Any app on the device can register that scheme, so a code sent
+// without the user doing anything could go to an impersonator
+// (redirecturi.NeedsUserInteraction). It gets the consent screen every time,
+// the screen works (it doesn't bounce back to authorize), approving issues
+// the code, and still no consent row is written.
+func (s *OAuthFlowSuite) TestTrustedClient_NativeRedirectStillGetsConsent() {
+	const nativeRedirect = "first-party-test://oauth/callback"
+	params := s.trustedClientParams("Native First Party")
+	params.RedirectUris = []string{nativeRedirect}
+	client := s.mustRegisterOAuthClient(params)
+	s.Require().True(client.Trusted)
+	user := s.newTestUser()
+	browser := s.mustSignInAs(user)
+
+	for range 2 {
+		scv := s.mustCreateStateAndCodeVerifier()
+		query := authorizeQueryFor(client.ClientID, nativeRedirect, "openid profile", scv, nil)
+		consentURL := s.requireConsentRedirect(s.get(browser, testBaseURL+"/oauth/authorize?"+query))
+		s.Contains(s.mustConsentPage(browser, consentURL), client.Name)
+
+		code := s.mustApprove(browser, consentURL)
+		status, body := s.postTokenForm(exchangeForm(client, code, scv, nil))
+		s.Require().Equal(http.StatusOK, status, "token exchange: %v", body)
+		s.Zero(s.userConsentCount(user, client), "no consent row is written for a trusted client")
+	}
+}

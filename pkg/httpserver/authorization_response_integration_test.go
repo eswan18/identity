@@ -34,6 +34,9 @@ const testIssuer = "http://localhost:8080"
 // that closure.
 func (s *OAuthFlowSuite) TestEveryAuthorizationResponseCarriesIss() {
 	const callback = "http://localhost:8080/callback"
+	// A remembered consent is honoured only for a web redirect
+	// (redirecturi.NeedsUserInteraction), so that case uses this one.
+	const webCallback = "https://app.example.com/callback"
 
 	authorize := func(c *http.Client, q url.Values) *http.Response {
 		resp, err := c.Get("http://localhost:8080/oauth/authorize?" + q.Encode())
@@ -57,6 +60,7 @@ func (s *OAuthFlowSuite) TestEveryAuthorizationResponseCarriesIss() {
 		{
 			name: "authorize: code, consent remembered",
 			do: func(c *http.Client, q url.Values) *http.Response {
+				q.Set("redirect_uri", webCallback)
 				resp := consent(c, "allow", q)
 				resp.Body.Close()
 				s.Require().Equal(http.StatusFound, resp.StatusCode)
@@ -138,7 +142,7 @@ func (s *OAuthFlowSuite) TestEveryAuthorizationResponseCarriesIss() {
 				httpClient, client := s.mustLoginAndGetAuthorizeClient(db.CreateOAuthClientParams{
 					ClientID:      s.mustGenerateRandomString(8),
 					Name:          "Iss Client",
-					RedirectUris:  []string{callback},
+					RedirectUris:  []string{callback, webCallback},
 					AllowedScopes: []string{"openid", "profile", "email"},
 				})
 				scv := s.mustCreateStateAndCodeVerifier()
@@ -154,7 +158,7 @@ func (s *OAuthFlowSuite) TestEveryAuthorizationResponseCarriesIss() {
 				s.Require().Equal(http.StatusFound, resp.StatusCode)
 				loc, err := url.Parse(resp.Header.Get("Location"))
 				s.Require().NoError(err)
-				s.Require().Equal("localhost:8080", loc.Host, "should redirect to the client, got %s", loc)
+				s.Require().Contains([]string{"localhost:8080", "app.example.com"}, loc.Host, "should redirect to the client, got %s", loc)
 				s.Require().Equal("/callback", loc.Path, "should redirect to the client, got %s", loc)
 
 				got := loc.Query()
