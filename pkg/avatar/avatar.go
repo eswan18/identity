@@ -4,8 +4,10 @@ package avatar
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -14,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/disintegration/imaging"
+	"github.com/eswan18/identity/pkg/membudget"
 	"github.com/eswan18/identity/pkg/storage"
 	"github.com/google/uuid"
 )
@@ -40,7 +43,9 @@ const (
 	MaxAvatarRequestBodySize = 10 * 1024 * 1024
 	// AvatarSize is the target dimension for resized avatars.
 	AvatarSize = 256
-	// MaxImageDimension is the maximum width/height allowed to prevent decompression bombs.
+	// MaxImageDimension is the maximum width/height allowed. The pixel budget
+	// (maxDecodeBytes) is what actually bounds decode memory; this caps extreme
+	// aspect ratios.
 	MaxImageDimension = 10000
 )
 
@@ -121,37 +126,107 @@ func (s *Service) Delete(ctx context.Context, currentURL string) error {
 	return s.storage.Delete(ctx, key)
 }
 
+// maxDecodeBytes bounds the memory one avatar decode may use: the decoded
+// pixel buffer plus the cropped copy imaging.Fill makes of it (see decodeCost).
+// It is charged from the image header, before any pixel is decoded.
+//
+// It exists because a small file can declare an enormous image: an all-zero
+// 10000x10000 PNG is under 400KB on the wire and 400MB decoded, and the pod's
+// memory limit is 256Mi. Checking the decoded image's bounds afterwards, as
+// this code used to, is too late -- the allocation that kills the process has
+// already happened.
+//
+// 96MiB admits a 12MP phone JPEG (about 85MB by decodeCost). The decode then
+// reserves its decodeCost from membudget.Default, which every other
+// memory-heavy operation shares, so it must also fit inside membudget.Total.
+const maxDecodeBytes = 96 << 20
+
+// croppedCopyBytesPerPixel is what imaging.Fill adds on top of the decoded
+// image: it crops to the target aspect ratio into a new NRGBA image (4 bytes
+// per pixel, up to the whole source) before resizing.
+const croppedCopyBytesPerPixel = 4
+
+// decodeCost estimates the peak bytes ResizeImage needs for an image with
+// this header: its decoded buffer plus the cropped NRGBA copy. Unknown color
+// models are charged as 16-bit RGBA, the most a stdlib decoder allocates.
+func decodeCost(cfg image.Config) int64 {
+	var bpp int64
+	switch m := cfg.ColorModel; {
+	case isPalette(m), m == color.GrayModel, m == color.AlphaModel:
+		bpp = 1
+	case m == color.Gray16Model, m == color.Alpha16Model:
+		bpp = 2
+	case m == color.YCbCrModel:
+		bpp = 3 // 4:4:4 worst case; subsampled JPEGs use less
+	case m == color.RGBAModel, m == color.NRGBAModel, m == color.CMYKModel, m == color.NYCbCrAModel:
+		bpp = 4
+	default:
+		bpp = 8
+	}
+	return int64(cfg.Width) * int64(cfg.Height) * (bpp + croppedCopyBytesPerPixel)
+}
+
+func isPalette(m color.Model) bool {
+	_, ok := m.(color.Palette)
+	return ok
+}
+
 // ResizeImage resizes an image to the standard avatar dimensions.
 // Returns the resized image data and content type (always JPEG for consistency).
+//
+// The image header is read and judged (dimensions, decodeCost) before the
+// image is decoded, so an image too large to process is refused without its
+// pixels ever being allocated.
 func ResizeImage(input io.Reader, contentType string) ([]byte, string, error) {
-	var img image.Image
-	var err error
+	data, err := io.ReadAll(input)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to read image: %w", err)
+	}
 
-	// Decode based on content type
+	var decode func(io.Reader) (image.Image, error)
 	switch contentType {
 	case "image/jpeg":
-		img, err = jpeg.Decode(input)
+		decode = jpeg.Decode
 	case "image/png":
-		img, err = png.Decode(input)
+		decode = png.Decode
 	case "image/gif", "image/webp":
 		// Use imaging library for gif/webp which handles more formats
-		img, err = imaging.Decode(input)
+		decode = func(r io.Reader) (image.Image, error) { return imaging.Decode(r) }
 	default:
 		return nil, "", &ValidationError{"Unsupported image format"}
 	}
+
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, "", &ValidationError{"Failed to decode image. Please ensure the file is a valid image."}
 	}
-
-	// Check image dimensions to prevent decompression bombs
-	bounds := img.Bounds()
-	width := bounds.Dx()
-	height := bounds.Dy()
-	if width > MaxImageDimension || height > MaxImageDimension {
-		return nil, "", &ValidationError{fmt.Sprintf("Image dimensions too large. Maximum allowed is %dx%d pixels.", MaxImageDimension, MaxImageDimension)}
+	if cfg.Width > MaxImageDimension || cfg.Height > MaxImageDimension || decodeCost(cfg) > maxDecodeBytes {
+		return nil, "", &ValidationError{fmt.Sprintf(
+			"Image dimensions too large. Please upload an image of at most about 12 megapixels and %dx%d pixels.",
+			MaxImageDimension, MaxImageDimension)}
 	}
-	if width <= 0 || height <= 0 {
+	if cfg.Width <= 0 || cfg.Height <= 0 {
 		return nil, "", &ValidationError{"Invalid image dimensions"}
+	}
+
+	release, err := membudget.Default.Acquire(decodeCost(cfg))
+	if err != nil {
+		if errors.Is(err, membudget.ErrBusy) {
+			return nil, "", &ValidationError{"The server is busy. Please try again in a moment."}
+		}
+		return nil, "", err
+	}
+	defer release()
+
+	img, err := decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, "", &ValidationError{"Failed to decode image. Please ensure the file is a valid image."}
+	}
+	// The budget was charged from the header, so a decoded image larger than
+	// the header declared is refused. (Smaller is legitimate: a GIF's first
+	// frame may cover only part of its logical screen.)
+	if b := img.Bounds(); b.Dx() > cfg.Width || b.Dy() > cfg.Height {
+		return nil, "", &ValidationError{"Failed to decode image. Please ensure the file is a valid image."}
 	}
 
 	// Resize to fit within AvatarSize x AvatarSize, maintaining aspect ratio

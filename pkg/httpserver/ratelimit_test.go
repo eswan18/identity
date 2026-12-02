@@ -224,3 +224,30 @@ func TestRateLimitMiddleware_CFConnectingIPIsTheKey(t *testing.T) {
 		t.Errorf("expected exactly 2 rate limiter buckets (one per CF-Connecting-IP), got %d", numLimiters)
 	}
 }
+
+func TestRateLimitKey(t *testing.T) {
+	tests := []struct{ ip, want string }{
+		{"198.51.100.7", "198.51.100.7"},
+		{"2001:db8:1:2:aaaa::1", "2001:db8:1:2::/64"},
+		{"2001:db8:1:2:ffff:ffff:ffff:ffff", "2001:db8:1:2::/64"},
+		{"2001:db8:1:3::1", "2001:db8:1:3::/64"},
+		{"::ffff:198.51.100.7", "::ffff:198.51.100.7"}, // IPv4-mapped stays per address
+		{"not-an-ip", "not-an-ip"},
+	}
+	for _, tt := range tests {
+		if got := rateLimitKey(tt.ip); got != tt.want {
+			t.Errorf("rateLimitKey(%q) = %q, want %q", tt.ip, got, tt.want)
+		}
+	}
+}
+
+// Two addresses in the same IPv6 /64 share one bucket.
+func TestRateLimitMiddleware_IPv6Slash64SharesLimiter(t *testing.T) {
+	handler, _ := rateLimitTestHandler(t)
+	if code := doRateLimitedRequest(handler, "10.0.0.5:1", map[string]string{"CF-Connecting-IP": "2001:db8:1:2::1"}); code != http.StatusOK {
+		t.Fatalf("first request: got %d", code)
+	}
+	if code := doRateLimitedRequest(handler, "10.0.0.5:1", map[string]string{"CF-Connecting-IP": "2001:db8:1:2::2"}); code != http.StatusTooManyRequests {
+		t.Fatalf("second address in the same /64: got %d, want 429", code)
+	}
+}

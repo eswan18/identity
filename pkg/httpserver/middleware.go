@@ -116,3 +116,40 @@ func (s *Server) maxAvatarUploadBytes(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
+
+// maxRequestBodyBytes caps every request body except the avatar upload's.
+// Every other body this server accepts is a short form or a small JSON
+// document; the largest (admin user creation) is well under 1KiB.
+const maxRequestBodyBytes = 64 << 10
+
+// avatarUploadPath is the one route whose body may exceed
+// maxRequestBodyBytes; maxAvatarUploadBytes bounds it instead.
+const avatarUploadPath = "/oauth/change-avatar"
+
+// limitRequestBody bounds request bodies before anything parses them.
+//
+// Without it, the first r.FormValue on a multipart/form-data request --
+// csrfMiddleware's, or the token, introspection, revocation and userinfo
+// handlers' -- runs ParseMultipartForm with Go's default 32MB memory limit
+// plus 10MB of non-file values, holding tens of megabytes per request.
+// A script can supply its own CSRF cookie and field, so that much is
+// reachable with no account, and a handful of concurrent requests exceeded
+// the pod's memory limit.
+//
+// A body that declares itself too large is refused with 413 up front; one
+// that does not (chunked) is wrapped in http.MaxBytesReader, so a parse stops
+// at the cap and the request then fails its CSRF or parameter checks.
+func limitRequestBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == avatarUploadPath {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.ContentLength > maxRequestBodyBytes {
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+		next.ServeHTTP(w, r)
+	})
+}

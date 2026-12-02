@@ -145,6 +145,18 @@ func rateEvery(interval time.Duration) rate.Limit {
 // the Tailscale ingress, in-cluster requests), we fall back to the host
 // portion of r.RemoteAddr - the actual TCP peer address, which cannot be
 // spoofed.
+// rateLimitKey maps a client IP to its rate-limit bucket. IPv4 addresses are
+// their own bucket. IPv6 addresses are grouped by /64: a single end site is
+// normally delegated at least a /64, so one client controls 2^64 addresses,
+// and keying on the full address handed it that many separate budgets.
+func rateLimitKey(ip string) string {
+	parsed := net.ParseIP(ip)
+	if parsed == nil || parsed.To4() != nil {
+		return ip
+	}
+	return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
 func getClientIP(r *http.Request) string {
 	if cfIP := r.Header.Get("CF-Connecting-IP"); cfIP != "" {
 		if parsed := net.ParseIP(cfIP); parsed != nil {
@@ -231,8 +243,7 @@ func rateLimitMiddleware(store *rateLimitStore, requestsPerMinute int) func(http
 				return
 			}
 
-			ip := getClientIP(r)
-			limiter := store.getLimiter(ip, perMinute(requestsPerMinute), requestsPerMinute)
+			limiter := store.getLimiter(rateLimitKey(getClientIP(r)), perMinute(requestsPerMinute), requestsPerMinute)
 
 			if !limiter.Allow() {
 				http.Error(w, "Rate limit exceeded. Please try again later.", http.StatusTooManyRequests)
