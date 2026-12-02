@@ -30,6 +30,9 @@ var forbiddenSamples = []string{
 	// IPv6.
 	"::", "::1", "::10.0.0.1",
 	"64:ff9b::a00:1", "64:ff9b:1::1",
+	"64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b:1:ffff::1", // NAT64 of loopback and metadata; top of 64:ff9b:1::/48
+	// SIIT IPv4-translated (::ffff:0:a.b.c.d): not IPv4-mapped, so Unmap leaves it alone.
+	"::ffff:0:7f00:1", "::ffff:0:a9fe:a9fe", "::ffff:0:a00:1", "::ffff:0:808:808",
 	"100::1",
 	"2001::1", "2001:0:4136:e378::1", "2001:1ff:ffff::1",
 	"2001:db8::1",

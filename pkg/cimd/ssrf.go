@@ -32,19 +32,20 @@ var forbiddenPrefixes = mustPrefixes(
 	"240.0.0.0/4",     // reserved, incl. limited broadcast 255.255.255.255
 	// IPv6. IPv4-mapped addresses (::ffff:0:0/96) are unmapped and judged as
 	// IPv4 before this list is consulted.
-	"::/96",          // unspecified, loopback ::1, deprecated IPv4-compatible
-	"64:ff9b::/96",   // NAT64 well-known prefix: embeds an IPv4 address
-	"64:ff9b:1::/48", // local-use NAT64
-	"100::/64",       // discard-only
-	"2001::/23",      // IETF protocol assignments, incl. Teredo 2001::/32
-	"2001:db8::/32",  // documentation
-	"2002::/16",      // 6to4: embeds an IPv4 address
-	"3fff::/20",      // documentation (RFC 9637)
-	"5f00::/16",      // SRv6 SIDs
-	"fc00::/7",       // unique local
-	"fe80::/10",      // link-local
-	"fec0::/10",      // deprecated site-local
-	"ff00::/8",       // multicast
+	"::/96",           // unspecified, loopback ::1, deprecated IPv4-compatible
+	"::ffff:0:0:0/96", // SIIT IPv4-translated (RFC 2765): embeds an IPv4 address; not IPv4-mapped, so Unmap leaves it
+	"64:ff9b::/96",    // NAT64 well-known prefix: embeds an IPv4 address
+	"64:ff9b:1::/48",  // local-use NAT64
+	"100::/64",        // discard-only
+	"2001::/23",       // IETF protocol assignments, incl. Teredo 2001::/32
+	"2001:db8::/32",   // documentation
+	"2002::/16",       // 6to4: embeds an IPv4 address
+	"3fff::/20",       // documentation (RFC 9637)
+	"5f00::/16",       // SRv6 SIDs
+	"fc00::/7",        // unique local
+	"fe80::/10",       // link-local
+	"fec0::/10",       // deprecated site-local
+	"ff00::/8",        // multicast
 )
 
 func mustPrefixes(ss ...string) []netip.Prefix {
