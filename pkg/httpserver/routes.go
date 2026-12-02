@@ -95,8 +95,6 @@ func (s *Server) registerRoutes() {
 		r.Get("/userinfo", s.HandleOauthUserInfo)
 		r.Post("/userinfo", s.HandleOauthUserInfo)
 		r.Get("/success", s.HandleSuccess)
-		// Email verification link (GET, single-use token in the query string).
-		r.Get("/verify-email", s.HandleVerifyEmail)
 		// Logout via GET is the OIDC RP-Initiated Logout redirect target: browsers
 		// navigate to end_session_endpoint, so there is no form to carry a token and
 		// GET is a safe method anyway. The POST form variant lives in the CSRF group.
@@ -143,6 +141,10 @@ func (s *Server) registerRoutes() {
 			r.Post("/forgot-password", s.HandleForgotPasswordPost)
 			r.Get("/reset-password", s.HandleResetPasswordGet)
 			r.Post("/reset-password", s.HandleResetPasswordPost)
+			// Email verification: the emailed link (GET) shows a confirmation
+			// page; only its POST verifies (see HandleVerifyEmail).
+			r.Get("/verify-email", s.HandleVerifyEmail)
+			r.Post("/verify-email", s.HandleVerifyEmailPost)
 			// Username reminder
 			r.Get("/forgot-username", s.HandleForgotUsernameGet)
 			r.Post("/forgot-username", s.HandleForgotUsernamePost)

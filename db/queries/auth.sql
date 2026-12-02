@@ -548,14 +548,37 @@ DELETE FROM auth_mfa_enrollment_pending WHERE expires_at <= now();
 
 -- Email verification queries
 
--- name: SetEmailVerified :exec
+-- name: SetEmailVerifiedForAddress :execrows
+-- Marks the account's email verified only if it still holds the address the
+-- verification token was sent to (migration 000019); 0 rows means it doesn't.
 UPDATE auth_users
 SET email_verified = true, email_verified_at = now(), updated_at = now()
-WHERE id = $1;
+WHERE id = sqlc.arg(user_id)::uuid AND email = sqlc.arg(email)::citext;
 
 -- name: CreateEmailToken :exec
-INSERT INTO auth_email_tokens (user_id, token_hash, token_type, expires_at)
-VALUES ($1, $2, $3, $4);
+-- email is the address the token is mailed to; verification requires it.
+INSERT INTO auth_email_tokens (user_id, token_hash, token_type, expires_at, email)
+VALUES ($1, $2, $3, $4, sqlc.narg(email));
+
+-- name: GetVerificationTokenView :one
+-- What the verification confirmation page shows: the address the link was
+-- sent to and the account it would verify. Read-only; ConsumeVerificationToken
+-- spends it.
+SELECT t.email AS token_email, u.username, u.email AS current_email
+FROM auth_email_tokens t
+JOIN auth_users u ON u.id = t.user_id
+WHERE t.token_hash = $1 AND t.token_type = 'verification'
+  AND t.expires_at > now() AND t.used_at IS NULL;
+
+-- name: ConsumeVerificationToken :one
+-- Atomically spends a live verification token, returning whose it was and
+-- the address it was sent to; no row if it was already used, expired or never
+-- existed, so two clicks cannot both succeed.
+UPDATE auth_email_tokens
+SET used_at = now()
+WHERE token_hash = $1 AND token_type = 'verification'
+  AND used_at IS NULL AND expires_at > now()
+RETURNING user_id, email;
 
 -- name: GetEmailToken :one
 SELECT * FROM auth_email_tokens
