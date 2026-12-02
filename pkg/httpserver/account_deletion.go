@@ -182,15 +182,7 @@ func (s *Server) HandleDeleteAccountPost(w http.ResponseWriter, r *http.Request)
 	// and the code exchange both reject an inactive user, so a failure here is
 	// logged, not fatal.
 	s.endCredentialsBestEffort(r.Context(), "HandleDeleteAccountPost", user.ID, signOutEverywhere)
-	http.SetCookie(w, &http.Cookie{
-		Name:     "session_id",
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   s.isSecureContext(),
-		SameSite: http.SameSiteLaxMode,
-	})
+	s.clearSessionCookie(w)
 
 	s.debugf("HandleDeleteAccountPost: user %s scheduled for deletion", user.Username)
 

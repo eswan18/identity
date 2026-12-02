@@ -193,7 +193,7 @@ func (s *Server) renderLoginError(w http.ResponseWriter, r *http.Request, status
 // for plain-HTTP local development; see Server.isSecureContext for how that's decided.
 func (s *Server) setSessionCookie(w http.ResponseWriter, session Session) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     "session_id",
+		Name:     s.sessionCookieName(),
 		Value:    session.ID,
 		Path:     "/",
 		Expires:  session.ExpiresAt,

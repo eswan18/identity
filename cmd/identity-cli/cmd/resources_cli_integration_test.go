@@ -294,7 +294,9 @@ func TestCLITrustedClients(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, cimdClient.Trusted)
 	require.Equal(t, "Claude", cimdClient.Name, "a refused update changes nothing")
-	mustCLI("client", "update", cimdURL, "--trusted=false")
+	// Nor is any other edit made to one: its details come from its document.
+	err = cli("client", "update", cimdURL, "--trusted=false")
+	require.ErrorContains(t, err, "metadata document")
 
 	// The database refuses it too, whatever path writes the row.
 	_, err = q.UpdateOAuthClient(ctx, db.UpdateOAuthClientParams{

@@ -100,6 +100,30 @@ func TestCLIOps(t *testing.T) {
 		require.Equal(t, b, got.Resources[0].Uri)
 	})
 
+	// A metadata-document client's details come from its document: no edit
+	// through ops may change one, whichever front end (command or panel) asks.
+	t.Run("MetadataDocumentClientNotEditable", func(t *testing.T) {
+		const docURL = "https://claude.ai/oauth/claude-code-client-metadata"
+		_, err := s.Q.CreateCIMDClient(ctx, db.CreateCIMDClientParams{
+			ClientID: docURL, Name: "Claude Code", RedirectUris: []string{"http://localhost/callback"},
+		})
+		require.NoError(t, err)
+
+		for name, u := range map[string]ClientUpdate{
+			"default resource": {DefaultResource: ptr(a)},
+			"name":             {Name: ptr("Renamed")},
+			"resources":        {Resources: ListEdit{Mode: Add, Values: []string{b}}},
+		} {
+			_, err = UpdateClient(ctx, s, docURL, u)
+			require.ErrorContains(t, err, "metadata", name)
+		}
+		got, err := GetClient(ctx, s, docURL)
+		require.NoError(t, err)
+		require.Equal(t, "Claude Code", got.Client.Name)
+		require.False(t, got.Client.DefaultResource.Valid, "default resource must be untouched")
+		require.Empty(t, got.Resources)
+	})
+
 	t.Run("TrustRules", func(t *testing.T) {
 		c, _, err := CreateClient(ctx, s, ClientCreate{Name: "Trust", RedirectURIs: []string{"https://t.example/cb"}, Scopes: []string{"openid"}})
 		require.NoError(t, err)

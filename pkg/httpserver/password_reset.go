@@ -102,7 +102,7 @@ func (s *Server) HandleForgotPasswordPost(w http.ResponseWriter, r *http.Request
 	user, err := s.datastore.Q.GetUserByEmail(r.Context(), emailAddr)
 	if err != nil {
 		// User not found - still show success message (no email enumeration)
-		s.debugf("HandleForgotPasswordPost: No user found for email %s", emailAddr)
+		s.debugf("HandleForgotPasswordPost: no user found for the submitted email")
 		s.renderForgotPassword(w, r, views.ForgotPasswordView{
 			Success: successMsg,
 		})
@@ -123,7 +123,12 @@ func (s *Server) HandleForgotPasswordPost(w http.ResponseWriter, r *http.Request
 	// gets its own detached context with a bounded timeout. Only plain values
 	// (userID, username, emailAddr, issuer) are captured, not any
 	// request-scoped mutable state.
-	go s.sendPasswordResetEmailAsync(user.ID, emailAddr)
+	//
+	// The mail goes to user.Email, the address on the account, never to the
+	// typed emailAddr: the lookup is case-insensitive (citext), so the typed
+	// string only has to fold to the stored one, and Unicode case folding lets
+	// a different address do that (U+0130 'İ' folds to 'i').
+	go s.sendPasswordResetEmailAsync(user.ID, user.Email)
 
 	s.renderForgotPassword(w, r, views.ForgotPasswordView{
 		Success: successMsg,
@@ -386,7 +391,7 @@ func (s *Server) HandleForgotUsernamePost(w http.ResponseWriter, r *http.Request
 	user, err := s.datastore.Q.GetUserByEmail(r.Context(), emailAddr)
 	if err != nil {
 		// User not found - still show success message (no email enumeration)
-		s.debugf("HandleForgotUsernamePost: No user found for email %s", emailAddr)
+		s.debugf("HandleForgotUsernamePost: no user found for the submitted email")
 		s.renderForgotUsername(w, r, views.ForgotPasswordView{
 			Success: successMsg,
 		})
@@ -398,8 +403,9 @@ func (s *Server) HandleForgotUsernamePost(w http.ResponseWriter, r *http.Request
 	// timing and content identical to the account-not-found case, and never
 	// let an email-send failure surface as a different HTTP response. Uses a
 	// detached context since r.Context() is cancelled once this handler
-	// returns (which happens right after this call).
-	go s.sendUsernameReminderEmailAsync(user.Username, emailAddr)
+	// returns (which happens right after this call). As there, the mail goes
+	// to the stored address, not the typed one.
+	go s.sendUsernameReminderEmailAsync(user.Username, user.Email)
 
 	s.renderForgotUsername(w, r, views.ForgotPasswordView{
 		Success: successMsg,

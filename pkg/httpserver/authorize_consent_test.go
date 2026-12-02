@@ -408,6 +408,47 @@ func (s *OAuthFlowSuite) TestConsentDenyRedirectsWithError() {
 	s.Equal(scv.State, location.Query().Get("state"))
 }
 
+// TestConsentRequiresExplicitDecision: only the consent page's own "allow"
+// approves. A missing or unrecognized decision used to count as approval; it
+// is now a 400 with no code and no stored consent.
+func (s *OAuthFlowSuite) TestConsentRequiresExplicitDecision() {
+	httpClient, client := s.mustLoginAndGetAuthorizeClient(db.CreateOAuthClientParams{
+		ClientID:        "consent-explicit-decision-client",
+		Name:            "Consent Explicit Decision App",
+		RedirectUris:    []string{"http://localhost:8080/callback"},
+		AllowedScopes:   []string{"openid"},
+		IsConfidential:  false,
+		DefaultResource: testResource("test-audience"),
+	})
+	scv := s.mustCreateStateAndCodeVerifier()
+	authorizeQuery := url.Values{
+		"client_id":             {client.ClientID},
+		"redirect_uri":          {"http://localhost:8080/callback"},
+		"response_type":         {"code"},
+		"scope":                 {"openid"},
+		"state":                 {scv.State},
+		"code_challenge":        {scv.CodeChallenge},
+		"code_challenge_method": {scv.CodeChallengeMethod},
+	}.Encode()
+
+	for _, decision := range []string{"", "Allow", "yes", "allow "} {
+		form := url.Values{"authorize_query": {authorizeQuery}}
+		if decision != "" {
+			form.Set("decision", decision)
+		}
+		resp, err := csrfPostFormLogin(s.T(), httpClient, "http://localhost:8080/oauth/consent", form)
+		s.Require().NoError(err)
+		resp.Body.Close()
+		s.Equal(http.StatusBadRequest, resp.StatusCode, "decision %q must be rejected", decision)
+		s.Empty(resp.Header.Get("Location"), "decision %q must not redirect (no code)", decision)
+	}
+
+	var consents int
+	s.Require().NoError(s.datastore.DB.QueryRowContext(s.T().Context(),
+		"SELECT count(*) FROM oauth_user_consents WHERE client_id = $1", client.ID).Scan(&consents))
+	s.Zero(consents, "no consent may be stored without an explicit allow")
+}
+
 func (s *OAuthFlowSuite) TestConsentRemembered() {
 	httpClient, client := s.mustLoginAndGetAuthorizeClient(db.CreateOAuthClientParams{
 		ClientID:        "consent-remember-client",

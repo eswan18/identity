@@ -58,6 +58,25 @@ type ClientUpdate struct {
 	ExpectFingerprint string
 }
 
+// KindRegistered is the kind of a client registered here, the only kind that
+// is edited. The other kind, "cimd", is materialized from a Client ID Metadata
+// Document: its details come from the document, and the server rewrites the
+// row from it.
+const KindRegistered = "registered"
+
+// ErrNotEditable is returned for an edit to a client that is not registered
+// here.
+var ErrNotEditable = errors.New("its details come from its metadata document, so it can't be edited")
+
+// CheckEditable refuses a client that is not KindRegistered. UpdateClient
+// applies it; front ends may call it first to say so before offering a form.
+func CheckEditable(c db.OauthClient) error {
+	if c.Kind != KindRegistered {
+		return fmt.Errorf("client %s is a %s client: %w", c.ClientID, c.Kind, ErrNotEditable)
+	}
+	return nil
+}
+
 // ListClients returns every client, newest first.
 func ListClients(ctx context.Context, s *store.Store) ([]db.OauthClient, error) {
 	clients, err := s.Q.ListOAuthClients(ctx)
@@ -111,7 +130,7 @@ func CreateClient(ctx context.Context, s *store.Store, in ClientCreate) (ClientD
 	// A trusted client skips consent, so it may only have exact, non-loopback
 	// redirect URIs (README, "Trusted (first-party) clients").
 	if in.Trusted {
-		if err := internal.ValidateTrustable("registered", in.RedirectURIs); err != nil {
+		if err := internal.ValidateTrustable(KindRegistered, in.RedirectURIs); err != nil {
 			return ClientDetail{}, "", err
 		}
 	}
@@ -187,6 +206,15 @@ func UpdateClient(ctx context.Context, s *store.Store, clientID string, u Client
 	}
 	if u.ExpectFingerprint != "" && u.ExpectFingerprint != current.Fingerprint() {
 		return ClientDetail{}, fmt.Errorf("client %s %w", clientID, ErrStale)
+	}
+	if err := CheckEditable(current.Client); err != nil {
+		// Asked to trust one, give the reason trust in particular is refused.
+		if u.Trusted != nil && *u.Trusted {
+			if terr := internal.ValidateTrustable(current.Client.Kind, nil); terr != nil {
+				return ClientDetail{}, terr
+			}
+		}
+		return ClientDetail{}, err
 	}
 	cur := current.Client
 

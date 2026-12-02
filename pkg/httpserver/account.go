@@ -199,18 +199,7 @@ func (s *Server) HandleChangePasswordPost(w http.ResponseWriter, r *http.Request
 
 	// Clear the now-invalid session cookie and send the user back to login,
 	// mirroring HandleDeactivateAccountPost's redirect-to-login pattern.
-	// Secure mirrors isSecureContext, consistent with setSessionCookie and the
-	// other session-clearing cookies (logout, deactivate) so the flag is never
-	// dropped when the service is served over HTTPS.
-	http.SetCookie(w, &http.Cookie{
-		Name:     "session_id",
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   s.isSecureContext(),
-		SameSite: http.SameSiteLaxMode,
-	})
+	s.clearSessionCookie(w)
 	http.Redirect(w, r, "/oauth/login?password_changed=true", http.StatusFound)
 }
 
@@ -563,7 +552,7 @@ func (s *Server) getUserFromSessionIncludingInactive(r *http.Request) (db.AuthUs
 // doGetUserFromSession is the shared implementation for session-based user retrieval.
 // The getUserByID parameter selects which DB query to use (active-only vs all users).
 func (s *Server) doGetUserFromSession(r *http.Request, getUserByID func(context.Context, uuid.UUID) (db.AuthUser, error)) (db.AuthUser, error) {
-	cookie, err := r.Cookie("session_id")
+	cookie, err := r.Cookie(s.sessionCookieName())
 	if err != nil {
 		return db.AuthUser{}, err
 	}
@@ -656,15 +645,7 @@ func (s *Server) HandleDeactivateAccountPost(w http.ResponseWriter, r *http.Requ
 	s.debugf("HandleDeactivateAccountPost: User %s deactivated successfully", user.Username)
 
 	// Clear the cookie.
-	http.SetCookie(w, &http.Cookie{
-		Name:     "session_id",
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   s.isSecureContext(),
-		SameSite: http.SameSiteLaxMode,
-	})
+	s.clearSessionCookie(w)
 
 	// Redirect to login with a message
 	http.Redirect(w, r, "/oauth/login?deactivated=true", http.StatusFound)

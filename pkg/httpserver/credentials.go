@@ -189,9 +189,12 @@ func (s *Server) doValidateCredentials(ctx context.Context, username, password s
 		return db.AuthUser{}, ErrMissingCredentials
 	}
 
+	// The typed username is never logged: a user who types their password
+	// into the username box would put it in the logs, and a string with
+	// newlines in it forges log lines. Log the account's ID when there is one.
 	user, err := getUserByUsername(ctx, username)
 	if err == sql.ErrNoRows {
-		log.Printf("validateCredentials: user not found: %s", username)
+		log.Printf("validateCredentials: no such user")
 		return db.AuthUser{}, ErrInvalidCredentials
 	}
 	if err != nil {
@@ -200,11 +203,11 @@ func (s *Server) doValidateCredentials(ctx context.Context, username, password s
 
 	valid, err := auth.VerifyPassword(password, user.PasswordHash)
 	if err != nil {
-		log.Printf("validateCredentials: password verification error for user %s: %v", username, err)
+		log.Printf("validateCredentials: password verification error for user %s: %v", user.ID, err)
 		return db.AuthUser{}, ErrInternal
 	}
 	if !valid {
-		log.Printf("validateCredentials: invalid password for user: %s", username)
+		log.Printf("validateCredentials: invalid password for user %s", user.ID)
 		return db.AuthUser{}, ErrInvalidCredentials
 	}
 

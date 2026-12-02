@@ -610,20 +610,20 @@ func fetchCSRFToken(t *testing.T, client *http.Client, getURL string) (string, *
 	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	for _, c := range resp.Cookies() {
-		if c.Name == csrfCookieName {
+		if c.Name == csrfCookieBase {
 			return c.Value, c
 		}
 	}
 	if client.Jar != nil {
 		if u, err := url.Parse(getURL); err == nil {
 			for _, c := range client.Jar.Cookies(u) {
-				if c.Name == csrfCookieName {
+				if c.Name == csrfCookieBase {
 					return c.Value, c
 				}
 			}
 		}
 	}
-	require.FailNowf(t, "csrf token missing", "no %s cookie returned from %s", csrfCookieName, getURL)
+	require.FailNowf(t, "csrf token missing", "no %s cookie returned from %s", csrfCookieBase, getURL)
 	return "", nil
 }
 

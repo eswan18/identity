@@ -447,7 +447,8 @@ at once, consent rows from before included.
 ### Health & Documentation
 
 - `GET /health` - Health check endpoint
-- `GET /docs` - API documentation (Swagger/OpenAPI)
+- `GET /openapi.json` - OpenAPI spec
+- `GET /openapi/index.html` - Swagger UI over that spec, local development only: it is not served when `JWT_ISSUER` is https (staging and prod)
 
 ## OAuth Flow Example
 

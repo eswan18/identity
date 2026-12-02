@@ -1110,7 +1110,7 @@ func (s *Server) extractJTIFromToken(token string) string {
 // getSessionFromCookie checks if the user is authenticated via session cookie.
 // Returns (session, true) if authenticated, (nil Session, false) otherwise.
 func (s *Server) getSessionFromCookie(r *http.Request) (Session, error) {
-	cookie, err := r.Cookie("session_id")
+	cookie, err := r.Cookie(s.sessionCookieName())
 	if err != nil {
 		return Session{}, fmt.Errorf("failed to get session from cookie: %w", err)
 	}
@@ -1271,9 +1271,23 @@ func (s *Server) HandleConsentGet(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// The values of the consent form's "decision" field, one per button in
+// pkg/views/consent.templ.
+const (
+	consentDecisionAllow = "allow"
+	consentDecisionDeny  = "deny"
+)
+
 // HandleConsentPost processes the consent decision.
 func (s *Server) HandleConsentPost(w http.ResponseWriter, r *http.Request) {
+	// Approval is only ever the exact value the consent page's Allow button
+	// sends (pkg/views/consent.templ). Anything else -- missing, misspelled --
+	// is neither a yes nor a no, and is refused before any code can be minted.
 	decision := r.FormValue("decision")
+	if decision != consentDecisionAllow && decision != consentDecisionDeny {
+		http.Error(w, "invalid consent decision", http.StatusBadRequest)
+		return
+	}
 	// The authorization request the consent page carried. It came back through
 	// a form the user controls, so it is re-validated below exactly as
 	// /oauth/authorize validates a request that arrives directly.
@@ -1302,7 +1316,7 @@ func (s *Server) HandleConsentPost(w http.ResponseWriter, r *http.Request) {
 	// and the client is entitled to be told the user said no regardless of the
 	// state of their account. Checking first would silently swallow the refusal
 	// of, say, a deactivated user and leave the client waiting.
-	if decision == "deny" {
+	if decision == consentDecisionDeny {
 		redirectError("access_denied", "User denied consent")
 		return
 	}

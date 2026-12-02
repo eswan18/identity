@@ -69,6 +69,39 @@ func TestSecurityHeadersMiddleware_HSTSGatedOnSecureContext(t *testing.T) {
 	})
 }
 
+// TestSecurityHeadersMiddleware_NoStore: pages such as MFA setup (the live TOTP
+// secret) and password reset (the reset token) must not be kept in a browser or
+// proxy cache, so every response but a static asset is no-store.
+func TestSecurityHeadersMiddleware_NoStore(t *testing.T) {
+	plain := securityHeadersMiddleware(false)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for _, path := range []string{"/oauth/mfa-setup", "/oauth/reset-password?token=x", "/", "/health"} {
+		rec := httptest.NewRecorder()
+		plain.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s: Cache-Control = %q, want no-store", path, got)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	plain.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, staticPathPrefix+"style.css", nil))
+	if got := rec.Header().Get("Cache-Control"); got != "" {
+		t.Errorf("static asset: Cache-Control = %q, want unset", got)
+	}
+
+	// A handler that sets its own policy (JWKS) still wins.
+	own := securityHeadersMiddleware(false)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		w.WriteHeader(http.StatusOK)
+	}))
+	rec = httptest.NewRecorder()
+	own.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, jwksPath, nil))
+	if got := rec.Header().Get("Cache-Control"); got != "public, max-age=3600" {
+		t.Errorf("handler-set Cache-Control was overridden: got %q", got)
+	}
+}
+
 // TestIsSecureContext verifies the signal that gates both the session cookie's Secure
 // attribute and HSTS: it must be derived from the service's public issuer URL, never
 // from config.HTTPAddress (which is just the local listen address, e.g. ":8000", and
