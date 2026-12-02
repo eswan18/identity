@@ -230,45 +230,79 @@ func pngInterlaced(data []byte) bool {
 	return len(data) > 28 && data[28] == 1
 }
 
-// jpegFrame walks a JPEG's marker segments to its start-of-frame and reports
-// whether it is progressive and how many components it has. If no frame
-// header can be found it reports the worst case (progressive, 4 components),
-// so a malformed header can only make the estimate higher.
+// jpegFrame reports whether a JPEG is progressive and how many components it
+// has, by walking its markers exactly as image/jpeg's decoder does (see the
+// marker loop in (*decoder).decode): "\xff\x00" is skipped as two bytes,
+// bytes before the next 0xFF are skipped, fill bytes are skipped, RSTn has no
+// length, and only DHT, DQT, DRI, APPn and COM segments are skipped by
+// length. Any disagreement with the decoder would let a file show this walker
+// one frame header and the decoder another, so wherever the decoder would
+// fail -- or this walker cannot be sure -- it reports the worst case
+// (progressive, 4 components), which can only make the estimate higher.
 func jpegFrame(data []byte) (progressive bool, components int) {
 	const worstComponents = 4
-	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+	if len(data) < 2 || data[0] != 0xFF || data[1] != 0xD8 {
 		return true, worstComponents
 	}
-	for i := 2; i+3 < len(data); {
-		if data[i] != 0xFF {
+	i := 2
+	next := func() (byte, bool) {
+		if i >= len(data) {
+			return 0, false
+		}
+		b := data[i]
+		i++
+		return b, true
+	}
+	for {
+		b0, ok0 := next()
+		b1, ok1 := next()
+		if !ok0 || !ok1 {
 			return true, worstComponents
 		}
-		marker := data[i+1]
-		switch {
-		case marker == 0xFF: // fill byte
-			i++
-			continue
-		case marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7): // no length
-			i += 2
-			continue
-		case marker == 0xDA || marker == 0xD9: // scan or end before any frame
-			return true, worstComponents
-		}
-		segLen := int(data[i+2])<<8 | int(data[i+3])
-		if marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
-			// SOFn: length(2) precision(1) height(2) width(2) components(1)
-			if i+9 >= len(data) {
+		for b0 != 0xFF {
+			b0 = b1
+			if b1, ok1 = next(); !ok1 {
 				return true, worstComponents
 			}
-			progressive = marker == 0xC2 || marker == 0xC6 || marker == 0xCA || marker == 0xCE
-			return progressive, int(data[i+9])
 		}
-		if segLen < 2 {
+		marker := b1
+		if marker == 0x00 {
+			continue
+		}
+		for marker == 0xFF {
+			if marker, ok1 = next(); !ok1 {
+				return true, worstComponents
+			}
+		}
+		if marker == 0xD9 { // EOI before any frame
 			return true, worstComponents
 		}
-		i += 2 + segLen
+		if marker >= 0xD0 && marker <= 0xD7 { // RSTn
+			continue
+		}
+		hi, okh := next()
+		lo, okl := next()
+		if !okh || !okl {
+			return true, worstComponents
+		}
+		n := int(hi)<<8 + int(lo) - 2
+		if n < 0 {
+			return true, worstComponents
+		}
+		switch {
+		case marker == 0xC0 || marker == 0xC1 || marker == 0xC2: // the SOFs the decoder supports
+			// precision(1) height(2) width(2) components(1)
+			if i+5 >= len(data) {
+				return true, worstComponents
+			}
+			return marker == 0xC2, int(data[i+5])
+		case marker == 0xC4, marker == 0xDB, marker == 0xDD, // DHT, DQT, DRI
+			marker >= 0xE0 && marker <= 0xEF, marker == 0xFE: // APPn, COM
+			i += n
+		default: // SOS before a frame, other SOFn, unknown: the decoder fails
+			return true, worstComponents
+		}
 	}
-	return true, worstComponents
 }
 
 // ResizeImage resizes an image to the standard avatar dimensions.

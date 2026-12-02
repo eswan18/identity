@@ -400,3 +400,46 @@ func TestResizeImage_GIFFrameSmallerThanScreen(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "image/jpeg", contentType)
 }
+
+// TestJPEGFrame_MatchesGoDecoderOnStuffedMarker: Go's decoder skips "\xff\x00"
+// as two bytes and then scans junk up to the next 0xFF. A walker that instead
+// read a length after it would skip the real (progressive) frame header here
+// and land on a fake baseline one that the decoder never sees.
+func TestJPEGFrame_MatchesGoDecoderOnStuffedMarker(t *testing.T) {
+	data := []byte{0xFF, 0xD8, 0xFF, 0x00, 0x00, 0x30} // SOI, FF00, "length" 48
+	sof2 := jpegHeader(0xC2, 3)[9:]                    // the SOF2 segment alone
+	data = append(data, sof2...)
+	for len(data) < 52 {
+		data = append(data, 0)
+	}
+	data = append(data, jpegHeader(0xC0, 3)[9:]...) // decoy baseline SOF at 52
+
+	progressive, components := jpegFrame(data)
+	assert.True(t, progressive, "the decoder reads the SOF2 at offset 6 first")
+	assert.Equal(t, 3, components)
+}
+
+// TestJPEGFrame_UnknownMarkerIsWorstCase: anything the decoder would reject
+// (an unsupported SOFn, SOS before any frame) is charged as the worst case.
+func TestJPEGFrame_UnknownMarkerIsWorstCase(t *testing.T) {
+	for _, data := range [][]byte{
+		{0xFF, 0xD8, 0xFF, 0xC3, 0x00, 0x0B, 8, 0, 1, 0, 1, 1, 1, 0x11, 0},
+		{0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02},
+		{0xFF, 0xD8, 0xFF, 0x01, 0x00, 0x02},
+	} {
+		progressive, components := jpegFrame(data)
+		assert.True(t, progressive)
+		assert.Equal(t, 4, components)
+	}
+}
+
+// TestJPEGFrame_RealBaselineJPEG: a JPEG from the standard encoder (baseline,
+// 3 components) is read as such, so ordinary photos aren't charged the worst
+// case.
+func TestJPEGFrame_RealBaselineJPEG(t *testing.T) {
+	data, err := createTestJPEG(64, 48)
+	require.NoError(t, err)
+	progressive, components := jpegFrame(data)
+	assert.False(t, progressive)
+	assert.Equal(t, 3, components)
+}
