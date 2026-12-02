@@ -101,7 +101,7 @@ func (s *Server) HandleForgotPasswordPost(w http.ResponseWriter, r *http.Request
 	user, err := s.datastore.Q.GetUserByEmail(r.Context(), emailAddr)
 	if err != nil {
 		// User not found - still show success message (no email enumeration)
-		s.debugf("HandleForgotPasswordPost: No user found for email %s", emailAddr)
+		s.debugf("HandleForgotPasswordPost: no user found for the submitted email")
 		s.renderForgotPassword(w, r, views.ForgotPasswordView{
 			Success: successMsg,
 		})
@@ -395,7 +395,7 @@ func (s *Server) HandleForgotUsernamePost(w http.ResponseWriter, r *http.Request
 	user, err := s.datastore.Q.GetUserByEmail(r.Context(), emailAddr)
 	if err != nil {
 		// User not found - still show success message (no email enumeration)
-		s.debugf("HandleForgotUsernamePost: No user found for email %s", emailAddr)
+		s.debugf("HandleForgotUsernamePost: no user found for the submitted email")
 		s.renderForgotUsername(w, r, views.ForgotPasswordView{
 			Success: successMsg,
 		})
