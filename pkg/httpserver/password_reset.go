@@ -330,6 +330,8 @@ func (s *Server) HandleResetPasswordPost(w http.ResponseWriter, r *http.Request)
 	}
 
 	s.debugf("HandleResetPasswordPost: Password reset successfully for user %s", tokenRecord.Username)
+	// Resetting proves control of the mailbox: give sign-in its budget back.
+	s.clearPasswordAttempts(tokenRecord.Username)
 
 	// A password reset is a credential change: log the user out everywhere.
 	// Revoke all OAuth tokens and delete all sessions for this user, same as
