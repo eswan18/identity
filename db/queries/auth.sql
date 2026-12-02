@@ -564,7 +564,10 @@ VALUES ($1, $2, $3, $4, sqlc.narg(email));
 -- What the verification confirmation page shows: the address the link was
 -- sent to and the account it would verify. Read-only; ConsumeVerificationToken
 -- spends it.
-SELECT t.email AS token_email, u.username, u.email AS current_email
+-- address_current uses the same citext comparison SetEmailVerifiedForAddress
+-- does, so the page and the POST never disagree about it.
+SELECT t.email AS token_email, u.username,
+       COALESCE(t.email = u.email, false)::boolean AS address_current
 FROM auth_email_tokens t
 JOIN auth_users u ON u.id = t.user_id
 WHERE t.token_hash = $1 AND t.token_type = 'verification'
@@ -600,7 +603,10 @@ INSERT INTO auth_email_tokens (user_id, token_hash, token_type, expires_at)
 VALUES ($1, $2, 'password_reset', $3);
 
 -- name: GetPasswordResetTokenByHash :one
-SELECT et.*, u.id as uid, u.username, u.email, u.password_hash
+-- u.email is aliased: auth_email_tokens has an email column of its own (the
+-- address a token was sent to), and sqlc would otherwise name them Email and
+-- Email_2.
+SELECT et.*, u.id as uid, u.username, u.email AS user_email, u.password_hash
 FROM auth_email_tokens et
 JOIN auth_users u ON et.user_id = u.id
 WHERE et.token_hash = $1

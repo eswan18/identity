@@ -11,7 +11,6 @@ import (
 	"html"
 	"log"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/eswan18/identity/pkg/db"
@@ -121,7 +120,7 @@ func buildVerificationEmailHTML(username, verifyURL string) string {
 <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
     <h1 style="color: #1a1a1a;">Verify your email address</h1>
     <p>Hi %s,</p>
-    <p>Please click the button below to verify your email address:</p>
+    <p>Please click the button below, then confirm on the page it opens, to verify your email address:</p>
     <p style="margin: 30px 0;">
         <a href="%s" style="background-color: #4F46E5; color: white; padding: 12px 24px; text-decoration: none; border-radius: 6px; display: inline-block;">Verify Email</a>
     </p>
@@ -139,7 +138,7 @@ func buildVerificationEmailText(username, verifyURL string) string {
 
 Hi %s,
 
-Please click the link below to verify your email address:
+Please open the link below, then confirm on the page it opens, to verify your email address:
 
 %s
 
@@ -176,10 +175,19 @@ func (s *Server) HandleVerifyEmail(w http.ResponseWriter, r *http.Request) {
 		s.renderError(w, http.StatusBadRequest, "Invalid or Expired Link", invalidVerificationLink, "")
 		return
 	}
-	if !view.TokenEmail.Valid || !strings.EqualFold(view.TokenEmail.String, view.CurrentEmail) {
+	if !view.TokenEmail.Valid {
+		// Issued before links were bound to an address (by a pod still on the
+		// previous release); it can't verify anything, so treat it as invalid.
+		s.renderError(w, http.StatusBadRequest, "Invalid or Expired Link", invalidVerificationLink, "")
+		return
+	}
+	if !view.AddressCurrent {
 		s.renderError(w, http.StatusBadRequest, "Email Address Changed", staleVerificationLink, "")
 		return
 	}
+
+	// The page carries the token; keep it out of caches.
+	w.Header().Set("Cache-Control", "no-store")
 
 	_ = views.VerifyEmail(views.VerifyEmailView{
 		Token:     token,
@@ -217,17 +225,20 @@ func (s *Server) HandleVerifyEmailPost(w http.ResponseWriter, r *http.Request) {
 		s.renderError(w, http.StatusBadRequest, "Invalid or Expired Link", invalidVerificationLink, "")
 		return
 	}
-	verified := int64(0)
-	if spent.Email.Valid {
-		verified, err = q.SetEmailVerifiedForAddress(r.Context(), db.SetEmailVerifiedForAddressParams{
-			UserID: spent.UserID,
-			Email:  spent.Email.String,
-		})
-		if err != nil {
-			log.Printf("HandleVerifyEmailPost: set verified: %v", err)
-			s.renderError(w, http.StatusInternalServerError, "Verification Failed", "An error occurred while verifying your email. Please try again later.", "")
-			return
-		}
+	if !spent.Email.Valid {
+		// Unbound (see HandleVerifyEmail): it can't verify anything. Returning
+		// rolls the consume back, which is harmless; the token expires.
+		s.renderError(w, http.StatusBadRequest, "Invalid or Expired Link", invalidVerificationLink, "")
+		return
+	}
+	verified, err := q.SetEmailVerifiedForAddress(r.Context(), db.SetEmailVerifiedForAddressParams{
+		UserID: spent.UserID,
+		Email:  spent.Email.String,
+	})
+	if err != nil {
+		log.Printf("HandleVerifyEmailPost: set verified: %v", err)
+		s.renderError(w, http.StatusInternalServerError, "Verification Failed", "An error occurred while verifying your email. Please try again later.", "")
+		return
 	}
 	// Commit even when nothing was verified: the stale token stays spent.
 	if err := tx.Commit(); err != nil {

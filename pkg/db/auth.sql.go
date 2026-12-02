@@ -916,7 +916,7 @@ func (q *Queries) GetOAuthResourceByURI(ctx context.Context, uri string) (OauthR
 }
 
 const getPasswordResetTokenByHash = `-- name: GetPasswordResetTokenByHash :one
-SELECT et.id, et.user_id, et.token_hash, et.token_type, et.expires_at, et.used_at, et.created_at, et.email, u.id as uid, u.username, u.email, u.password_hash
+SELECT et.id, et.user_id, et.token_hash, et.token_type, et.expires_at, et.used_at, et.created_at, et.email, u.id as uid, u.username, u.email AS user_email, u.password_hash
 FROM auth_email_tokens et
 JOIN auth_users u ON et.user_id = u.id
 WHERE et.token_hash = $1
@@ -936,10 +936,13 @@ type GetPasswordResetTokenByHashRow struct {
 	Email        sql.NullString `json:"email"`
 	Uid          uuid.UUID      `json:"uid"`
 	Username     string         `json:"username"`
-	Email_2      string         `json:"email_2"`
+	UserEmail    string         `json:"user_email"`
 	PasswordHash string         `json:"password_hash"`
 }
 
+// u.email is aliased: auth_email_tokens has an email column of its own (the
+// address a token was sent to), and sqlc would otherwise name them Email and
+// Email_2.
 func (q *Queries) GetPasswordResetTokenByHash(ctx context.Context, tokenHash string) (GetPasswordResetTokenByHashRow, error) {
 	row := q.db.QueryRowContext(ctx, getPasswordResetTokenByHash, tokenHash)
 	var i GetPasswordResetTokenByHashRow
@@ -954,7 +957,7 @@ func (q *Queries) GetPasswordResetTokenByHash(ctx context.Context, tokenHash str
 		&i.Email,
 		&i.Uid,
 		&i.Username,
-		&i.Email_2,
+		&i.UserEmail,
 		&i.PasswordHash,
 	)
 	return i, err
@@ -1288,7 +1291,8 @@ func (q *Queries) GetUserMFAStatus(ctx context.Context, id uuid.UUID) (GetUserMF
 }
 
 const getVerificationTokenView = `-- name: GetVerificationTokenView :one
-SELECT t.email AS token_email, u.username, u.email AS current_email
+SELECT t.email AS token_email, u.username,
+       COALESCE(t.email = u.email, false)::boolean AS address_current
 FROM auth_email_tokens t
 JOIN auth_users u ON u.id = t.user_id
 WHERE t.token_hash = $1 AND t.token_type = 'verification'
@@ -1296,18 +1300,20 @@ WHERE t.token_hash = $1 AND t.token_type = 'verification'
 `
 
 type GetVerificationTokenViewRow struct {
-	TokenEmail   sql.NullString `json:"token_email"`
-	Username     string         `json:"username"`
-	CurrentEmail string         `json:"current_email"`
+	TokenEmail     sql.NullString `json:"token_email"`
+	Username       string         `json:"username"`
+	AddressCurrent bool           `json:"address_current"`
 }
 
 // What the verification confirmation page shows: the address the link was
 // sent to and the account it would verify. Read-only; ConsumeVerificationToken
 // spends it.
+// address_current uses the same citext comparison SetEmailVerifiedForAddress
+// does, so the page and the POST never disagree about it.
 func (q *Queries) GetVerificationTokenView(ctx context.Context, tokenHash string) (GetVerificationTokenViewRow, error) {
 	row := q.db.QueryRowContext(ctx, getVerificationTokenView, tokenHash)
 	var i GetVerificationTokenViewRow
-	err := row.Scan(&i.TokenEmail, &i.Username, &i.CurrentEmail)
+	err := row.Scan(&i.TokenEmail, &i.Username, &i.AddressCurrent)
 	return i, err
 }
 
