@@ -218,10 +218,18 @@ func (s *Server) registerRoutes() {
 		r.With(s.AdminAuthMiddleware("admin:users:read")).Get("/users/{id}", s.HandleAdminGetUser)
 	})
 
-	// Swagger
-	s.router.Get("/openapi/*", httpSwagger.Handler(
-		httpSwagger.URL("http://localhost:8080/openapi.json"),
-	))
+	// Swagger UI, for local development only. Deployed, it would run a
+	// third-party JS bundle (Swagger UI 4.15.5 with an old DOMPurify) on the
+	// identity origin, beside the session cookie, for a page that is no use
+	// there anyway: it points at localhost. Config has no environment name (ENV
+	// is unset in the k8s deployments), so "deployed" is the same signal HSTS and
+	// the cookie prefixes use: the issuer is https. Staging loses it too.
+	// The spec itself stays at /openapi.json.
+	if !s.isSecureContext() {
+		s.router.Get("/openapi/*", httpSwagger.Handler(
+			httpSwagger.URL("http://localhost:8080/openapi.json"),
+		))
+	}
 	s.router.Get("/openapi.json", s.HandleOpenAPISpec)
 
 	// 404 handler - catch all unmatched routes
