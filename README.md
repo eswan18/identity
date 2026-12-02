@@ -128,6 +128,20 @@ When MFA is enabled:
 4. On success, the OAuth flow continues as normal
 
 MFA is off by default. Users can enable/disable it themselves via account settings.
+Both need the current password as well as a code.
+
+### What a credential change ends
+
+| Change | Sessions | Unexchanged codes | Tokens | Reset links |
+|---|---|---|---|---|
+| Password change or reset | all | yes | revoked | deleted |
+| Account deactivation or deletion | all | yes | revoked | deleted |
+| MFA enabled | all but the one that enabled it | yes | revoked | kept |
+| MFA disabled | kept | yes | kept | kept |
+| Email change | kept | kept | kept | deleted |
+
+The cleanup lives in one place, `endCredentials` in
+`pkg/httpserver/credential_cleanup.go`.
 
 ### Connected Apps
 
@@ -422,7 +436,7 @@ at once, consent rows from before included.
 - `GET /oauth/mfa` - MFA code entry page (during login, if MFA enabled)
 - `POST /oauth/mfa` - Validate MFA code and complete login
 - `GET /oauth/mfa-setup` - Setup MFA with QR code (from account settings)
-- `POST /oauth/mfa-setup` - Verify setup code and enable MFA
+- `POST /oauth/mfa-setup` - Enable MFA (requires password + a code from the new authenticator)
 - `POST /oauth/mfa-disable` - Disable MFA (requires password + current MFA code)
 
 ### Health & Documentation

@@ -118,6 +118,30 @@ func (s *Server) HandleMFASetupPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Enrolling a second factor needs the current password, as disabling one
+	// does. Without it, anyone holding a stolen session could enroll an
+	// authenticator of their own and lock the account's owner out of it. The
+	// password is checked before the code, so a session alone is not even a
+	// code oracle. The checks and messages mirror HandleMFADisablePost; the
+	// page re-rendered is the setup page, with the same pending secret, so the
+	// user can correct the password without scanning a new QR code.
+	password := r.FormValue("password")
+	if password == "" {
+		s.renderMFASetupPage(w, r, user.Username, pending.Secret, "Password is required to enable MFA")
+		return
+	}
+	valid, err := auth.VerifyPassword(password, user.PasswordHash)
+	if err != nil {
+		log.Printf("[ERROR] HandleMFASetupPost: Failed to verify password: %v", err)
+		s.renderMFASetupPage(w, r, user.Username, pending.Secret, "An error occurred")
+		return
+	}
+	if !valid {
+		w.WriteHeader(http.StatusUnauthorized)
+		s.renderMFASetupPage(w, r, user.Username, pending.Secret, "Password is incorrect")
+		return
+	}
+
 	if code == "" {
 		s.renderMFASetupPage(w, r, user.Username, pending.Secret, "Please enter the verification code from your authenticator app.")
 		return
@@ -159,6 +183,18 @@ func (s *Server) HandleMFASetupPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.debugf("HandleMFASetupPost: MFA enabled for user: %s", user.Username)
+
+	// Enabling MFA is a credential change: whatever signed in with the password
+	// alone must sign in again with the second factor. End every other session,
+	// every unexchanged authorization code and every token. The session that
+	// enabled MFA is kept, unlike a password change, which signs out even its
+	// own: this one has just proven both the password and the new factor.
+	// Failures are logged: MFA is already enabled.
+	keep := credentialCleanup{sessions: true, codes: true, tokens: true}
+	if cookie, err := r.Cookie("session_id"); err == nil {
+		keep.keepSessionID = cookie.Value
+	}
+	s.endCredentials(r.Context(), "HandleMFASetupPost", user.ID, keep)
 
 	// Redirect to account settings with success message
 	http.Redirect(w, r, "/oauth/account-settings?mfa_enabled=true", http.StatusFound)
@@ -267,6 +303,12 @@ func (s *Server) HandleMFADisablePost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.debugf("HandleMFADisablePost: MFA disabled for user: %s", user.Username)
+
+	// Disabling MFA is a credential change too, so, as with the others, no
+	// authorization code issued before it can be exchanged after it. Sessions
+	// and tokens are left alone: they were established with a stronger sign-in
+	// than the account now requires.
+	s.endCredentials(r.Context(), "HandleMFADisablePost", user.ID, credentialCleanup{codes: true})
 
 	// Redirect to account settings with success message
 	http.Redirect(w, r, "/oauth/account-settings?mfa_disabled=true", http.StatusFound)

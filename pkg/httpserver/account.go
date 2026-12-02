@@ -188,17 +188,11 @@ func (s *Server) HandleChangePasswordPost(w http.ResponseWriter, r *http.Request
 	s.debugf("HandleChangePasswordPost: Password updated successfully for user: %s", user.Username)
 
 	// A password change is a credential change: log the user out everywhere.
-	// Revoke all OAuth tokens and delete all sessions (including the current
-	// one) for this user, same as account deactivation does.
-	userIDNullable := uuid.NullUUID{UUID: user.ID, Valid: true}
-	if err := s.datastore.Q.RevokeAllUserTokens(r.Context(), db.RevokeAllUserTokensParams{UserID: userIDNullable, Reason: string(revokedLogout)}); err != nil {
-		log.Printf("[ERROR] HandleChangePasswordPost: Failed to revoke tokens: %v", err)
-		// Continue anyway - the password was already changed successfully.
-	}
-	if err := s.datastore.Q.DeleteAllUserSessions(r.Context(), user.ID); err != nil {
-		log.Printf("[ERROR] HandleChangePasswordPost: Failed to delete sessions: %v", err)
-		// Continue anyway - the password was already changed successfully.
-	}
+	// Delete all sessions (including the current one), unexchanged
+	// authorization codes and password-reset links, and revoke all OAuth
+	// tokens, same as account deactivation does. Failures are logged: the
+	// password was already changed.
+	s.endCredentials(r.Context(), "HandleChangePasswordPost", user.ID, signOutEverywhere)
 
 	// Clear the now-invalid session cookie and send the user back to login,
 	// mirroring HandleDeactivateAccountPost's redirect-to-login pattern.
@@ -423,6 +417,11 @@ func (s *Server) HandleChangeEmailPost(w http.ResponseWriter, r *http.Request) {
 
 	s.debugf("HandleChangeEmailPost: Email updated successfully from %s to %s", user.Email, newEmail)
 
+	// A reset link mailed before the change went to the old address, which may
+	// be exactly the mailbox the user is moving away from. It must not be able
+	// to reset the password afterwards.
+	s.endCredentials(r.Context(), "HandleChangeEmailPost", user.ID, credentialCleanup{resetTokens: true})
+
 	// The new address hasn't been verified yet (UpdateUserEmail resets
 	// email_verified to false), so send a fresh verification email to it.
 	// Mirror HandleForgotPasswordPost's pattern: a failure to send shouldn't
@@ -635,21 +634,17 @@ func (s *Server) HandleDeactivateAccountPost(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Revoke all OAuth tokens for this user
-	userIDNullable := uuid.NullUUID{UUID: user.ID, Valid: true}
-	if err := s.datastore.Q.RevokeAllUserTokens(r.Context(), db.RevokeAllUserTokensParams{UserID: userIDNullable, Reason: string(revokedLogout)}); err != nil {
-		log.Printf("[ERROR] HandleDeactivateAccountPost: Failed to revoke tokens: %v", err)
-		// Continue anyway - account is deactivated, tokens will be rejected on use
-	}
+	// Sign the user out everywhere: every session (not just this one -- a
+	// session on another device would otherwise outlive the deactivation),
+	// every unexchanged authorization code (the token endpoint does not check
+	// that the user is active, so a code would still redeem), every token and
+	// every password-reset link. Failures are logged: the account is already
+	// deactivated.
+	s.endCredentials(r.Context(), "HandleDeactivateAccountPost", user.ID, signOutEverywhere)
 
 	s.debugf("HandleDeactivateAccountPost: User %s deactivated successfully", user.Username)
 
-	// Delete the session and clear the cookie
-	cookie, _ := r.Cookie("session_id")
-	if cookie != nil {
-		s.datastore.Q.DeleteSession(r.Context(), cookie.Value)
-	}
-
+	// Clear the cookie.
 	http.SetCookie(w, &http.Cookie{
 		Name:     "session_id",
 		Value:    "",

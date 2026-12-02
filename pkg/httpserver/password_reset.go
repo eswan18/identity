@@ -332,19 +332,13 @@ func (s *Server) HandleResetPasswordPost(w http.ResponseWriter, r *http.Request)
 	s.debugf("HandleResetPasswordPost: Password reset successfully for user %s", tokenRecord.Username)
 
 	// A password reset is a credential change: log the user out everywhere.
-	// Revoke all OAuth tokens and delete all sessions for this user, same as
-	// HandleChangePasswordPost and account deactivation do. There's no active
-	// session tied to this request (the user isn't logged in during a reset),
-	// so there's no cookie to clear here.
-	userIDNullable := uuid.NullUUID{UUID: tokenRecord.UserID, Valid: true}
-	if err := s.datastore.Q.RevokeAllUserTokens(r.Context(), db.RevokeAllUserTokensParams{UserID: userIDNullable, Reason: string(revokedLogout)}); err != nil {
-		log.Printf("[ERROR] HandleResetPasswordPost: Failed to revoke tokens: %v", err)
-		// Continue anyway - the password was already reset successfully.
-	}
-	if err := s.datastore.Q.DeleteAllUserSessions(r.Context(), tokenRecord.UserID); err != nil {
-		log.Printf("[ERROR] HandleResetPasswordPost: Failed to delete sessions: %v", err)
-		// Continue anyway - the password was already reset successfully.
-	}
+	// Delete every session, every unexchanged authorization code and every
+	// other reset link (a second link mailed earlier must not reset the new
+	// password), and revoke every token, same as HandleChangePasswordPost and
+	// account deactivation do. There's no active session tied to this request
+	// (the user isn't logged in during a reset), so there's no cookie to clear
+	// here. Failures are logged: the password was already reset.
+	s.endCredentials(r.Context(), "HandleResetPasswordPost", tokenRecord.UserID, signOutEverywhere)
 
 	// Redirect to login with success message
 	http.Redirect(w, r, "/oauth/login?password_reset=true", http.StatusFound)

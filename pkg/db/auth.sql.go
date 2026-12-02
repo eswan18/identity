@@ -533,6 +533,24 @@ func (q *Queries) DeleteOAuthResource(ctx context.Context, uri string) (int64, e
 	return result.RowsAffected()
 }
 
+const deleteOtherUserSessions = `-- name: DeleteOtherUserSessions :exec
+DELETE FROM auth_sessions
+WHERE user_id = $1
+  AND id <> $2::text
+`
+
+type DeleteOtherUserSessionsParams struct {
+	UserID        uuid.UUID `json:"user_id"`
+	KeepSessionID string    `json:"keep_session_id"`
+}
+
+// Every session of one user except the one making the request, for a change
+// (enabling MFA) that should end every other browser but not this one.
+func (q *Queries) DeleteOtherUserSessions(ctx context.Context, arg DeleteOtherUserSessionsParams) error {
+	_, err := q.db.ExecContext(ctx, deleteOtherUserSessions, arg.UserID, arg.KeepSessionID)
+	return err
+}
+
 const deleteSession = `-- name: DeleteSession :exec
 DELETE FROM auth_sessions
 WHERE id = $1
@@ -552,6 +570,24 @@ WHERE client_id = $1
 // Codes issued to one client, for any user, and not yet exchanged.
 func (q *Queries) DeleteUnconsumedClientAuthorizationCodes(ctx context.Context, clientID uuid.UUID) (int64, error) {
 	result, err := q.db.ExecContext(ctx, deleteUnconsumedClientAuthorizationCodes, clientID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const deleteUnconsumedUserAuthorizationCodes = `-- name: DeleteUnconsumedUserAuthorizationCodes :execrows
+DELETE FROM oauth_authorization_codes
+WHERE user_id = $1
+  AND consumed_at IS NULL
+`
+
+// Codes issued to one user, for any client, and not yet exchanged. Run with
+// RevokeAllUserTokens when a credential changes or the account closes: a code
+// minted before the change could otherwise be redeemed after it, for a new
+// refresh-token family the revocation never saw. Returns how many.
+func (q *Queries) DeleteUnconsumedUserAuthorizationCodes(ctx context.Context, userID uuid.UUID) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteUnconsumedUserAuthorizationCodes, userID)
 	if err != nil {
 		return 0, err
 	}
@@ -628,6 +664,20 @@ type DeleteUserEmailTokensParams struct {
 
 func (q *Queries) DeleteUserEmailTokens(ctx context.Context, arg DeleteUserEmailTokensParams) error {
 	_, err := q.db.ExecContext(ctx, deleteUserEmailTokens, arg.UserID, arg.TokenType)
+	return err
+}
+
+const deleteUserPasswordResetTokens = `-- name: DeleteUserPasswordResetTokens :exec
+DELETE FROM auth_email_tokens
+WHERE user_id = $1
+  AND token_type = 'password_reset'
+`
+
+// Every password reset token one user holds, used or not. Run when the
+// password or the email address changes, so no link mailed before the change
+// (perhaps to an address the account no longer has) can reset it afterwards.
+func (q *Queries) DeleteUserPasswordResetTokens(ctx context.Context, userID uuid.UUID) error {
+	_, err := q.db.ExecContext(ctx, deleteUserPasswordResetTokens, userID)
 	return err
 }
 

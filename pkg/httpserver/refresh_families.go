@@ -39,7 +39,8 @@ const (
 	// presented again.
 	revokedReuseDetected revocationReason = "reuse_detected"
 	// revokedLogout: the user was signed out everywhere (password change or
-	// reset, account deactivation).
+	// reset, MFA enabled, account deactivation or deletion; see
+	// endCredentials).
 	revokedLogout revocationReason = "logout"
 	// revokedRevoked: revoked by its client at /oauth/revoke (RFC 7009).
 	revokedRevoked revocationReason = "revoked"
