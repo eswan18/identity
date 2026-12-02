@@ -35,9 +35,12 @@ type Server struct {
 	// mfaAttemptStore bounds failed MFA verifications per account, independently
 	// of the requester's IP. See mfaAttemptAllowed.
 	mfaAttemptStore *rateLimitStore
-	jwtGenerator    *jwt.Generator
-	emailSender     email.Sender
-	avatarService   *avatar.Service
+	// passwordAttemptStore bounds sign-in password attempts per username,
+	// independently of the requester's IP. See chargePasswordAttempt.
+	passwordAttemptStore *rateLimitStore
+	jwtGenerator         *jwt.Generator
+	emailSender          email.Sender
+	avatarService        *avatar.Service
 	// clientMetadata resolves clients identified by a Client ID Metadata
 	// Document (see cimd_clients.go). Built from CIMD_ALLOWED_HOSTS; with an
 	// empty allow-list it is disabled and resolves nothing.
@@ -109,6 +112,7 @@ func New(config *config.Config, datastore *store.Store, emailSender email.Sender
 		protocolLimitStore:    protocolLimitStore,
 		verificationMailStore: newRateLimitStore(verificationMailEntryTTL),
 		mfaAttemptStore:       newRateLimitStore(mfaAttemptEntryTTL),
+		passwordAttemptStore:  newRateLimitStore(passwordAttemptEntryTTL),
 		jwtGenerator:          jwtGen,
 		emailSender:           emailSender,
 		avatarService:         avatar.NewService(storageProvider),
@@ -249,6 +253,9 @@ func (s *Server) Close() error {
 	if s.mfaAttemptStore != nil {
 		s.mfaAttemptStore.Stop()
 	}
+	if s.passwordAttemptStore != nil {
+		s.passwordAttemptStore.Stop()
+	}
 	return err
 }
 
@@ -271,5 +278,8 @@ func (s *Server) ResetRateLimits() {
 	}
 	if s.mfaAttemptStore != nil {
 		s.mfaAttemptStore.Reset()
+	}
+	if s.passwordAttemptStore != nil {
+		s.passwordAttemptStore.Reset()
 	}
 }

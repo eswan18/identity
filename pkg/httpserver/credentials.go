@@ -38,6 +38,7 @@ var (
 	ErrInvalidCredentials = errors.New("invalid username or password")
 	ErrAccountDeactivated = errors.New("account deactivated")
 	ErrInternal           = errors.New("an error occurred")
+	ErrTooManyAttempts    = errors.New("too many sign-in attempts for this account; wait a few minutes and try again, or reset your password")
 )
 
 // Sentinel errors for OAuth client validation
@@ -188,6 +189,10 @@ func (s *Server) doValidateCredentials(ctx context.Context, username, password s
 	if username == "" || password == "" {
 		return db.AuthUser{}, ErrMissingCredentials
 	}
+	// Before the lookup, so it behaves the same for names that don't exist.
+	if !s.chargePasswordAttempt(username) {
+		return db.AuthUser{}, ErrTooManyAttempts
+	}
 
 	// The typed username is never logged: a user who types their password
 	// into the username box would put it in the logs, and a string with
@@ -211,6 +216,7 @@ func (s *Server) doValidateCredentials(ctx context.Context, username, password s
 		return db.AuthUser{}, ErrInvalidCredentials
 	}
 
+	s.clearPasswordAttempts(username)
 	return user, nil
 }
 

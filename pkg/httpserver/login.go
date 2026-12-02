@@ -101,6 +101,8 @@ func (s *Server) HandleLoginPost(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusBadRequest
 		} else if errors.Is(err, ErrInvalidCredentials) {
 			status = http.StatusUnauthorized
+		} else if errors.Is(err, ErrTooManyAttempts) {
+			status = http.StatusTooManyRequests
 		}
 		s.renderLoginError(w, r, status, err.Error(), request)
 		return
