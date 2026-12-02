@@ -132,16 +132,21 @@ Both need the current password as well as a code.
 
 ### What a credential change ends
 
-| Change | Sessions | Unexchanged codes | Tokens | Reset links |
+| Change | Sessions and MFA login challenges | Unexchanged codes | Tokens | Reset links |
 |---|---|---|---|---|
 | Password change or reset | all | yes | revoked | deleted |
 | Account deactivation or deletion | all | yes | revoked | deleted |
-| MFA enabled | all but the one that enabled it | yes | revoked | kept |
+| MFA enabled | all but the session that enabled it | yes | revoked | kept |
 | MFA disabled | kept | yes | kept | kept |
 | Email change | kept | kept | kept | deleted |
 
 The cleanup lives in one place, `endCredentials` in
-`pkg/httpserver/credential_cleanup.go`.
+`pkg/httpserver/credential_cleanup.go`. Every change but the two account
+closures writes itself and its cleanup in one transaction, so a failed cleanup
+fails the request. The closures clean up best-effort: the account is already
+inactive, and the code exchange and refresh grant refuse an inactive user. The
+code exchange also refuses a code created before the user's last password
+change.
 
 ### Connected Apps
 
