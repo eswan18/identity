@@ -93,7 +93,7 @@ func (s *Service) Upload(ctx context.Context, userID string, file io.Reader, con
 	}
 
 	// Resize the image (this also validates it's a real image and checks dimensions)
-	resizedData, outputContentType, err := ResizeImage(bytes.NewReader(data), detectedType)
+	resizedData, outputContentType, err := resizeImageBytes(data, detectedType)
 	if err != nil {
 		return "", err
 	}
@@ -127,7 +127,8 @@ func (s *Service) Delete(ctx context.Context, currentURL string) error {
 }
 
 // maxDecodeBytes bounds the memory one avatar decode may use: the decoded
-// pixel buffer plus the cropped copy imaging.Fill makes of it (see decodeCost).
+// pixel buffer, the decoder's working memory and the cropped square copy (see
+// decodeCost).
 // It is charged from the image header, before any pixel is decoded.
 //
 // It exists because a small file can declare an enormous image: an all-zero
@@ -141,48 +142,151 @@ func (s *Service) Delete(ctx context.Context, currentURL string) error {
 // memory-heavy operation shares, so it must also fit inside membudget.Total.
 const maxDecodeBytes = 96 << 20
 
-// croppedCopyBytesPerPixel is what imaging.Fill adds on top of the decoded
-// image: it crops to the target aspect ratio into a new NRGBA image (4 bytes
-// per pixel, up to the whole source) before resizing.
+// croppedCopyBytesPerPixel is what squaring the image adds on top of the
+// decoded image: imaging.CropCenter copies the central square into a new NRGBA
+// image (4 bytes per pixel, at most the whole source).
 const croppedCopyBytesPerPixel = 4
 
-// decodeCost estimates the peak bytes ResizeImage needs for an image with
-// this header: its decoded buffer plus the cropped NRGBA copy. Unknown color
-// models are charged as 16-bit RGBA, the most a stdlib decoder allocates.
-func decodeCost(cfg image.Config) int64 {
-	var bpp int64
-	switch m := cfg.ColorModel; {
-	case isPalette(m), m == color.GrayModel, m == color.AlphaModel:
-		bpp = 1
-	case m == color.Gray16Model, m == color.Alpha16Model:
-		bpp = 2
-	case m == color.YCbCrModel:
-		bpp = 3 // 4:4:4 worst case; subsampled JPEGs use less
-	case m == color.RGBAModel, m == color.NRGBAModel, m == color.CMYKModel, m == color.NYCbCrAModel:
-		bpp = 4
-	default:
-		bpp = 8
-	}
-	return int64(cfg.Width) * int64(cfg.Height) * (bpp + croppedCopyBytesPerPixel)
+// decodeCost estimates the peak bytes ResizeImage needs to decode and square
+// an image: its decoded buffer, the decoder's working memory, and the cropped
+// copy. data is the file (only its header is inspected), format and cfg are
+// what image.DecodeConfig reported.
+//
+// Every estimate is an upper bound on what Go's decoders allocate, because
+// the header is all there is to go on: a cost that is too low lets a small
+// file allocate more than the shared budget said it would.
+func decodeCost(data []byte, format string, cfg image.Config) int64 {
+	return pixelCost(data, format, cfg) + resizeOverhead(cfg)
 }
 
-func isPalette(m color.Model) bool {
-	_, ok := m.(color.Palette)
-	return ok
+// resizeOverhead is what scaling the square and encoding the result add:
+// imaging.Resize scales horizontally first, into an AvatarSize-wide NRGBA
+// image as tall as the square, then vertically; the JPEG encoder and the
+// final small images, measured, take under two mebibytes.
+func resizeOverhead(cfg image.Config) int64 {
+	side := int64(min(cfg.Width, cfg.Height))
+	return AvatarSize*side*4 + 2<<20
+}
+
+// pixelCost is decodeCost without resizeOverhead: the decoded image, the
+// decoder's working memory and the cropped copy.
+func pixelCost(data []byte, format string, cfg image.Config) int64 {
+	px := int64(cfg.Width) * int64(cfg.Height)
+	bpp := modelBytesPerPixel(cfg.ColorModel)
+	switch format {
+	case "png":
+		// png.DecodeConfig stops at IHDR, before any tRNS chunk, and a gray
+		// image with tRNS decodes to NRGBA (Gray16 to NRGBA64).
+		switch cfg.ColorModel {
+		case color.GrayModel:
+			bpp = 4
+		case color.Gray16Model:
+			bpp = 8
+		}
+		// Adam7: each pass is decoded into its own image beside the final
+		// one; the largest pass is half the pixels.
+		if pngInterlaced(data) {
+			return px*bpp + px*bpp/2 + px*croppedCopyBytesPerPixel
+		}
+	case "jpeg":
+		if cfg.ColorModel == color.CMYKModel {
+			bpp = 8 // decoded as YCbCr plus a K plane, then converted to CMYK
+		}
+		// A progressive JPEG keeps every block's coefficients ([64]int32
+		// per 8x8 block: 4 bytes per pixel) for each component until the
+		// last scan. Subsampled components need less; this charges full size.
+		if progressive, components := jpegFrame(data); progressive {
+			bpp += 4 * int64(components)
+		}
+	}
+	return px * (bpp + croppedCopyBytesPerPixel)
+}
+
+// modelBytesPerPixel is the size of one pixel of the image a stdlib decoder
+// returns for this color model. Unknown models are charged as 16-bit RGBA,
+// the most any of them allocates.
+func modelBytesPerPixel(m color.Model) int64 {
+	if _, ok := m.(color.Palette); ok {
+		return 1
+	}
+	switch m {
+	case color.GrayModel, color.AlphaModel:
+		return 1
+	case color.Gray16Model, color.Alpha16Model:
+		return 2
+	case color.YCbCrModel:
+		return 3 // 4:4:4 worst case; subsampled JPEGs use less
+	case color.RGBAModel, color.NRGBAModel, color.CMYKModel, color.NYCbCrAModel:
+		return 4
+	default:
+		return 8
+	}
+}
+
+// pngInterlaced reports whether a PNG's IHDR declares Adam7 interlacing:
+// the byte after the 8-byte signature, the chunk length and type, and the
+// width, height, bit depth, color type, compression and filter fields.
+func pngInterlaced(data []byte) bool {
+	return len(data) > 28 && data[28] == 1
+}
+
+// jpegFrame walks a JPEG's marker segments to its start-of-frame and reports
+// whether it is progressive and how many components it has. If no frame
+// header can be found it reports the worst case (progressive, 4 components),
+// so a malformed header can only make the estimate higher.
+func jpegFrame(data []byte) (progressive bool, components int) {
+	const worstComponents = 4
+	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+		return true, worstComponents
+	}
+	for i := 2; i+3 < len(data); {
+		if data[i] != 0xFF {
+			return true, worstComponents
+		}
+		marker := data[i+1]
+		switch {
+		case marker == 0xFF: // fill byte
+			i++
+			continue
+		case marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7): // no length
+			i += 2
+			continue
+		case marker == 0xDA || marker == 0xD9: // scan or end before any frame
+			return true, worstComponents
+		}
+		segLen := int(data[i+2])<<8 | int(data[i+3])
+		if marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
+			// SOFn: length(2) precision(1) height(2) width(2) components(1)
+			if i+9 >= len(data) {
+				return true, worstComponents
+			}
+			progressive = marker == 0xC2 || marker == 0xC6 || marker == 0xCA || marker == 0xCE
+			return progressive, int(data[i+9])
+		}
+		if segLen < 2 {
+			return true, worstComponents
+		}
+		i += 2 + segLen
+	}
+	return true, worstComponents
 }
 
 // ResizeImage resizes an image to the standard avatar dimensions.
 // Returns the resized image data and content type (always JPEG for consistency).
-//
-// The image header is read and judged (dimensions, decodeCost) before the
-// image is decoded, so an image too large to process is refused without its
-// pixels ever being allocated.
 func ResizeImage(input io.Reader, contentType string) ([]byte, string, error) {
 	data, err := io.ReadAll(input)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to read image: %w", err)
 	}
+	return resizeImageBytes(data, contentType)
+}
 
+// resizeImageBytes is ResizeImage on bytes already in memory.
+//
+// The image header is read and judged (dimensions, decodeCost) before the
+// image is decoded, so an image too large to process is refused without its
+// pixels ever being allocated.
+func resizeImageBytes(data []byte, contentType string) ([]byte, string, error) {
 	var decode func(io.Reader) (image.Image, error)
 	switch contentType {
 	case "image/jpeg":
@@ -196,20 +300,21 @@ func ResizeImage(input io.Reader, contentType string) ([]byte, string, error) {
 		return nil, "", &ValidationError{"Unsupported image format"}
 	}
 
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, "", &ValidationError{"Failed to decode image. Please ensure the file is a valid image."}
-	}
-	if cfg.Width > MaxImageDimension || cfg.Height > MaxImageDimension || decodeCost(cfg) > maxDecodeBytes {
-		return nil, "", &ValidationError{fmt.Sprintf(
-			"Image dimensions too large. Please upload an image of at most about 12 megapixels and %dx%d pixels.",
-			MaxImageDimension, MaxImageDimension)}
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 {
 		return nil, "", &ValidationError{"Invalid image dimensions"}
 	}
+	cost := decodeCost(data, format, cfg)
+	if cfg.Width > MaxImageDimension || cfg.Height > MaxImageDimension || cost > maxDecodeBytes {
+		return nil, "", &ValidationError{fmt.Sprintf(
+			"Image dimensions too large. Please upload an image of at most about 12 megapixels and %dx%d pixels.",
+			MaxImageDimension, MaxImageDimension)}
+	}
 
-	release, err := membudget.Default.Acquire(decodeCost(cfg))
+	release, err := membudget.Default.Acquire(cost)
 	if err != nil {
 		if errors.Is(err, membudget.ErrBusy) {
 			return nil, "", &ValidationError{"The server is busy. Please try again in a moment."}
@@ -225,13 +330,17 @@ func ResizeImage(input io.Reader, contentType string) ([]byte, string, error) {
 	// The budget was charged from the header, so a decoded image larger than
 	// the header declared is refused. (Smaller is legitimate: a GIF's first
 	// frame may cover only part of its logical screen.)
-	if b := img.Bounds(); b.Dx() > cfg.Width || b.Dy() > cfg.Height {
+	b := img.Bounds()
+	if b.Dx() > cfg.Width || b.Dy() > cfg.Height {
 		return nil, "", &ValidationError{"Failed to decode image. Please ensure the file is a valid image."}
 	}
 
-	// Resize to fit within AvatarSize x AvatarSize, maintaining aspect ratio
-	// Then crop to square from center
-	resized := imaging.Fill(img, AvatarSize, AvatarSize, imaging.Center, imaging.Lanczos)
+	// Crop the central square, then scale it. (imaging.Fill gives the same
+	// picture, but for a thin image it scales the long side up by
+	// AvatarSize/short side before cropping: ~1.5GiB for a 10000x2 PNG.)
+	side := min(b.Dx(), b.Dy())
+	square := imaging.CropCenter(img, side, side)
+	resized := imaging.Resize(square, AvatarSize, AvatarSize, imaging.Lanczos)
 
 	// Encode as JPEG for consistent output
 	var buf bytes.Buffer

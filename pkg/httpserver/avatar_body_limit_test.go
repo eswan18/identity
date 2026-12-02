@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/eswan18/identity/pkg/avatar"
+	"github.com/eswan18/identity/pkg/membudget"
 )
 
 // newAvatarMultipartRequest builds a POST /oauth/change-avatar request whose
@@ -132,22 +134,68 @@ func TestMaxAvatarUploadBytes_AllowsUpToMaxAvatarSizePlusOverhead(t *testing.T) 
 	}
 }
 
-// TestChangeAvatarRoute_OversizedBodyRejectedBeforeCSRF drives the request
-// through the real router (registerRoutes) rather than calling the middleware
-// directly, confirming the route is wired so the body-size limit applies
-// ahead of csrfMiddleware: with no csrf_token cookie at all (which would
-// normally trip csrfMiddleware's 403 "missing CSRF token" check first if it
-// ran before the size check), an oversized body still gets the 413 from
-// maxAvatarUploadBytes, proving that middleware runs first.
-func TestChangeAvatarRoute_OversizedBodyRejectedBeforeCSRF(t *testing.T) {
+// readCounter records how many bytes were read from a request body.
+type readCounter struct {
+	r io.Reader
+	n int
+}
+
+func (c *readCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+func (c *readCounter) Close() error { return nil }
+
+// TestChangeAvatarRoute_AnonymousRefusedBeforeBodyRead drives the request
+// through the real router: an upload with no session is sent to sign in
+// without a byte of its body being read, so anonymous requests cannot make
+// the server parse (or spool, or hold) an upload at all. The body-size limit
+// and CSRF check run after requireActiveUser, in that order (routes.go).
+func TestChangeAvatarRoute_AnonymousRefusedBeforeBodyRead(t *testing.T) {
 	s := newHermeticTestServer(t)
 
 	req := newAvatarMultipartRequest(t, avatar.MaxAvatarRequestBodySize+1)
+	body := &readCounter{r: req.Body}
+	req.Body = body
 	rec := httptest.NewRecorder()
 	s.router.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("expected 413 from the body-size limit ahead of CSRF, got %d: %s",
-			rec.Code, rec.Body.String())
+	if rec.Code != http.StatusFound {
+		t.Fatalf("anonymous upload: expected a redirect to sign in, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if body.n != 0 {
+		t.Fatalf("anonymous upload: %d bytes of the body were read before refusing it", body.n)
+	}
+}
+
+// TestMaxAvatarUploadBytes_BusyWhenUploadSlotsTaken: while every upload slot
+// is held, another upload is refused (after the wait) without its body being
+// parsed.
+func TestMaxAvatarUploadBytes_BusyWhenUploadSlotsTaken(t *testing.T) {
+	saved := avatarUploads
+	t.Cleanup(func() { avatarUploads = saved })
+	avatarUploads = membudget.New(avatarUploadCost, 10*time.Millisecond)
+	release, err := avatarUploads.Acquire(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	s := newHermeticTestServer(t)
+	reached := false
+	h := s.maxAvatarUploadBytes(okHandler(&reached))
+	req := newAvatarMultipartRequest(t, 1024)
+	body := &readCounter{r: req.Body}
+	req.Body = body
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 while the upload budget is exhausted, got %d", rec.Code)
+	}
+	if reached || body.n != 0 {
+		t.Fatalf("a refused upload must not be parsed (reached=%v, read=%d)", reached, body.n)
 	}
 }

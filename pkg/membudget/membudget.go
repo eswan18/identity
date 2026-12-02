@@ -59,12 +59,13 @@ func (b *Budget) Acquire(n int64) (release func(), err error) {
 // Total is the process-wide budget in bytes.
 //
 // The pod's memory limit is 256Mi and GOMEMLIMIT (k8s/base/deployment.yaml)
-// is 200MiB. 144MiB here leaves the rest for the Go runtime, the HTTP
-// server's ordinary per-request allocations and the 1MiB-capped request
-// bodies. It admits two password hashes at once (2 x 64MiB) or one avatar
-// decode plus nothing else of size -- enough for a service with a handful of
+// is 200MiB. Total (128MiB) plus the avatar upload budget (avatarUploads in
+// pkg/httpserver, ~32MiB) leaves ~40MiB for the Go runtime and ordinary
+// per-request allocations (bodies are capped at 64KiB). It admits two
+// password hashes at once (2 x 64MiB), or one avatar decode (at most 96MiB)
+// with logins waiting behind it -- enough for a service with a handful of
 // users, where one login waiting a second behind another is invisible.
-const Total = 144 << 20
+const Total = 128 << 20
 
 // Default is the process-wide budget.
 var Default = New(Total, 10*time.Second)

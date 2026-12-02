@@ -26,8 +26,8 @@ func argon2Bytes(m uint32) int64 { return int64(m) * 1024 }
 // HashPassword hashes a password using argon2id.
 //
 // The hash's memory is reserved from membudget.Default first; when the budget
-// stays full it returns membudget.ErrBusy, which callers report as a
-// try-again error.
+// stays full it returns membudget.ErrBusy, which callers report through their
+// ordinary error path (the request fails and can simply be retried).
 func HashPassword(password string) (string, error) {
 	salt := make([]byte, saltLength)
 	if _, err := rand.Read(salt); err != nil {

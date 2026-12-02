@@ -277,25 +277,103 @@ func TestResizeImage_RejectsBombBeforeDecoding(t *testing.T) {
 		"refusing an oversized image must not allocate its pixel buffer (allocated %d bytes)", allocated)
 }
 
-// TestDecodeCost: the budget is charged per decoded byte, so the same pixel
-// count costs more in a format that decodes to more bytes per pixel.
-func TestDecodeCost(t *testing.T) {
-	px := int64(1000 * 1000)
-	gray := decodeCost(image.Config{ColorModel: color.GrayModel, Width: 1000, Height: 1000})
-	rgba := decodeCost(image.Config{ColorModel: color.RGBAModel, Width: 1000, Height: 1000})
-	rgba64 := decodeCost(image.Config{ColorModel: color.RGBA64Model, Width: 1000, Height: 1000})
-	paletted := decodeCost(image.Config{ColorModel: color.Palette{color.Black}, Width: 1000, Height: 1000})
+// TestDecodeCost_ColorModels: the budget is charged per decoded byte, so the
+// same pixel count costs more in a format that decodes to more bytes per pixel.
+func TestDecodeCost_ColorModels(t *testing.T) {
+	const w, h = 1000, 1000
+	px := int64(w * h)
+	cfg := func(m color.Model) image.Config { return image.Config{ColorModel: m, Width: w, Height: h} }
+	crop := px * croppedCopyBytesPerPixel
 
-	assert.Equal(t, px*(1+croppedCopyBytesPerPixel), gray)
-	assert.Equal(t, px*(4+croppedCopyBytesPerPixel), rgba)
-	assert.Equal(t, px*(8+croppedCopyBytesPerPixel), rgba64)
-	assert.Equal(t, px*(1+croppedCopyBytesPerPixel), paletted)
+	assert.Equal(t, px*4+crop, pixelCost(nil, "gif", cfg(color.RGBAModel)))
+	assert.Equal(t, px*8+crop, pixelCost(nil, "gif", cfg(color.RGBA64Model)))
+	assert.Equal(t, px*1+crop, pixelCost(nil, "gif", cfg(color.Palette{color.Black})))
+}
+
+// TestDecodeCost_PNG: png.DecodeConfig stops at IHDR, so it cannot see a tRNS
+// chunk, which turns Gray into NRGBA and Gray16 into NRGBA64 when decoded.
+// Gray PNGs are charged as if they had one. Adam7 interlacing holds a pass
+// image beside the full one, so interlaced PNGs cost half again.
+func TestDecodeCost_PNG(t *testing.T) {
+	const w, h = 1000, 1000
+	px := int64(w * h)
+	crop := px * croppedCopyBytesPerPixel
+	gray := image.Config{ColorModel: color.GrayModel, Width: w, Height: h}
+	gray16 := image.Config{ColorModel: color.Gray16Model, Width: w, Height: h}
+
+	plain := pngHeaderOnly(w, h)
+	assert.Equal(t, px*4+crop, pixelCost(plain, "png", gray))
+	assert.Equal(t, px*8+crop, pixelCost(plain, "png", gray16))
+
+	interlaced := pngHeaderOnly(w, h)
+	interlaced[28] = 1 // IHDR interlace method: Adam7
+	assert.Equal(t, px*6+crop, pixelCost(interlaced, "png", gray))
+}
+
+// jpegHeader returns the start of a JPEG: SOI, an APP0 segment, then a start
+// of frame with the given marker and component count.
+func jpegHeader(sof byte, components byte) []byte {
+	b := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x05, 'J', 'F', 'I'}
+	segLen := 8 + 3*int(components)
+	b = append(b, 0xFF, sof, byte(segLen>>8), byte(segLen), 8, 0x03, 0xE8, 0x03, 0xE8, components)
+	for i := byte(0); i < components; i++ {
+		b = append(b, i+1, 0x11, 0)
+	}
+	return b
+}
+
+// TestDecodeCost_JPEG: a progressive JPEG keeps 4 bytes of coefficients per
+// pixel per component alongside the image; a CMYK JPEG is decoded as YCbCr
+// plus K and then converted. A JPEG whose frame header cannot be found is
+// charged as the worst case.
+func TestDecodeCost_JPEG(t *testing.T) {
+	const w, h = 1000, 1000
+	px := int64(w * h)
+	crop := px * croppedCopyBytesPerPixel
+	ycc := image.Config{ColorModel: color.YCbCrModel, Width: w, Height: h}
+	cmyk := image.Config{ColorModel: color.CMYKModel, Width: w, Height: h}
+
+	assert.Equal(t, px*3+crop, pixelCost(jpegHeader(0xC0, 3), "jpeg", ycc), "baseline")
+	assert.Equal(t, px*(3+12)+crop, pixelCost(jpegHeader(0xC2, 3), "jpeg", ycc), "progressive")
+	assert.Equal(t, px*8+crop, pixelCost(jpegHeader(0xC0, 4), "jpeg", cmyk), "baseline CMYK")
+	assert.Equal(t, px*(8+16)+crop, pixelCost(jpegHeader(0xC2, 4), "jpeg", cmyk), "progressive CMYK")
+	assert.Equal(t, px*(3+16)+crop, pixelCost([]byte{0xFF, 0xD8}, "jpeg", ycc), "no frame header found")
+}
+
+// TestDecodeCost_IncludesResize: the full charge adds the resize and encode
+// overhead to the pixel cost.
+func TestDecodeCost_IncludesResize(t *testing.T) {
+	cfg := image.Config{ColorModel: color.RGBAModel, Width: 3000, Height: 2000}
+	assert.Equal(t, pixelCost(nil, "gif", cfg)+AvatarSize*2000*4+2<<20, decodeCost(nil, "gif", cfg))
+}
+
+// TestResizeImage_ThinImageIsCheap: a 10000x2 image is tiny decoded, and
+// making a square avatar of it must stay tiny too. (imaging.Fill scaled the
+// long side by 256/2 before cropping, which took ~1.5GiB.)
+func TestResizeImage_ThinImageIsCheap(t *testing.T) {
+	for _, dims := range [][2]int{{10000, 2}, {2, 10000}, {10000, 1}} {
+		var buf bytes.Buffer
+		require.NoError(t, png.Encode(&buf, image.NewGray(image.Rect(0, 0, dims[0], dims[1]))))
+
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		out, _, err := ResizeImage(bytes.NewReader(buf.Bytes()), "image/png")
+		runtime.ReadMemStats(&after)
+
+		require.NoError(t, err, "%dx%d", dims[0], dims[1])
+		decoded, _, err := image.Decode(bytes.NewReader(out))
+		require.NoError(t, err)
+		assert.Equal(t, AvatarSize, decoded.Bounds().Dx())
+		assert.Equal(t, AvatarSize, decoded.Bounds().Dy())
+		assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(16<<20),
+			"%dx%d allocated %d bytes", dims[0], dims[1], after.TotalAlloc-before.TotalAlloc)
+	}
 }
 
 // TestResizeImage_AcceptsTypicalPhoto: a 12 MP JPEG (a common phone photo)
 // fits the budget.
 func TestResizeImage_AcceptsTypicalPhoto(t *testing.T) {
-	cost := decodeCost(image.Config{ColorModel: color.YCbCrModel, Width: 4032, Height: 3024})
+	cost := pixelCost(jpegHeader(0xC0, 3), "jpeg", image.Config{ColorModel: color.YCbCrModel, Width: 4032, Height: 3024})
 	assert.LessOrEqual(t, cost, int64(maxDecodeBytes))
 }
 
