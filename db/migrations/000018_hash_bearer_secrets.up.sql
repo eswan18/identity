@@ -14,6 +14,10 @@
 -- sees the hash. These are 256-bit random values, so an unsalted, fast hash is
 -- enough: there is nothing to brute-force. Existing rows are hashed in place,
 -- so live sessions and tokens keep working once the new code is serving.
+-- IMMUTABLE although convert_to is only STABLE (it depends on the server
+-- encoding): converting to a fixed encoding, UTF8, gives the same bytes for
+-- the same text, and IMMUTABLE lets the planner fold bearer_hash($1) to a
+-- constant and use each column's index.
 CREATE FUNCTION bearer_hash(secret text) RETURNS text
     LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
     AS $$ SELECT encode(sha256(convert_to(secret, 'UTF8')), 'hex') $$;

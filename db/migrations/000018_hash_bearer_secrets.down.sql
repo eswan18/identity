@@ -1,7 +1,8 @@
 -- The hashes cannot be turned back into the values the previous code looks
 -- up by, so rolling back ends every session, pending code and MFA challenge,
--- and retires every refresh token (the access tokens on those rows stay valid
--- until they expire, within the hour). Everyone signs in again.
+-- and revokes every token row that carried a refresh token, its access token
+-- included (revoked_at is set, which every liveness check reads). Everyone
+-- signs in again.
 --
 -- Clearing rather than leaving the hashes also keeps up-down-up correct: a
 -- second up must not hash an already-hashed value.
