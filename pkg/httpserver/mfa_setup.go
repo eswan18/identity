@@ -175,8 +175,14 @@ func (s *Server) HandleMFASetupPost(w http.ResponseWriter, r *http.Request) {
 	// which signs out even its own: this one has just proven both the password
 	// and the new factor.
 	cleanup := credentialCleanup{sessions: true, codes: true, tokens: true}
-	if cookie, err := r.Cookie("session_id"); err == nil {
-		cleanup.keepSessionID = cookie.Value
+	// Keep it by the id its row stores, read back through GetSession, rather
+	// than by the cookie's value: the comparison in DeleteOtherUserSessions is
+	// then between stored values, which stays right if session ids are stored
+	// hashed, and getSessionFromCookie knows the cookie's current name.
+	if sess, err := s.getSessionFromCookie(r); err == nil {
+		if row, err := s.datastore.Q.GetSession(r.Context(), sess.ID); err == nil {
+			cleanup.keepSessionID = row.ID
+		}
 	}
 	// Enable MFA with the server-stored secret, consume that pending secret
 	// (single use), and do the cleanup, in one transaction: MFA is never on

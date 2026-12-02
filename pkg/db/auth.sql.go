@@ -546,6 +546,8 @@ type DeleteOtherUserSessionsParams struct {
 
 // Every session of one user except the one making the request, for a change
 // (enabling MFA) that should end every other browser but not this one.
+// keep_session_id is the id as the row stores it (from GetSession), not the
+// cookie's value.
 func (q *Queries) DeleteOtherUserSessions(ctx context.Context, arg DeleteOtherUserSessionsParams) error {
 	_, err := q.db.ExecContext(ctx, deleteOtherUserSessions, arg.UserID, arg.KeepSessionID)
 	return err

@@ -402,6 +402,8 @@ WHERE user_id = $1;
 -- name: DeleteOtherUserSessions :exec
 -- Every session of one user except the one making the request, for a change
 -- (enabling MFA) that should end every other browser but not this one.
+-- keep_session_id is the id as the row stores it (from GetSession), not the
+-- cookie's value.
 DELETE FROM auth_sessions
 WHERE user_id = sqlc.arg(user_id)
   AND id <> sqlc.arg(keep_session_id)::text;
