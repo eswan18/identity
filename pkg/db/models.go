@@ -13,13 +13,14 @@ import (
 )
 
 type AuthEmailToken struct {
-	ID        uuid.UUID    `json:"id"`
-	UserID    uuid.UUID    `json:"user_id"`
-	TokenHash string       `json:"token_hash"`
-	TokenType string       `json:"token_type"`
-	ExpiresAt time.Time    `json:"expires_at"`
-	UsedAt    sql.NullTime `json:"used_at"`
-	CreatedAt time.Time    `json:"created_at"`
+	ID        uuid.UUID      `json:"id"`
+	UserID    uuid.UUID      `json:"user_id"`
+	TokenHash string         `json:"token_hash"`
+	TokenType string         `json:"token_type"`
+	ExpiresAt time.Time      `json:"expires_at"`
+	UsedAt    sql.NullTime   `json:"used_at"`
+	CreatedAt time.Time      `json:"created_at"`
+	Email     sql.NullString `json:"email"`
 }
 
 type AuthMfaEnrollmentPending struct {

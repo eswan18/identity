@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"html"
 	"log"
@@ -70,6 +72,7 @@ func (s *Server) sendVerificationEmail(ctx context.Context, userID uuid.UUID, us
 		TokenHash: tokenHash,
 		TokenType: tokenTypeVerification,
 		ExpiresAt: expiresAt,
+		Email:     sql.NullString{String: userEmail, Valid: true},
 	}); err != nil {
 		return fmt.Errorf("failed to store verification token: %w", err)
 	}
@@ -117,7 +120,7 @@ func buildVerificationEmailHTML(username, verifyURL string) string {
 <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
     <h1 style="color: #1a1a1a;">Verify your email address</h1>
     <p>Hi %s,</p>
-    <p>Please click the button below to verify your email address:</p>
+    <p>Please click the button below, then confirm on the page it opens, to verify your email address:</p>
     <p style="margin: 30px 0;">
         <a href="%s" style="background-color: #4F46E5; color: white; padding: 12px 24px; text-decoration: none; border-radius: 6px; display: inline-block;">Verify Email</a>
     </p>
@@ -135,7 +138,7 @@ func buildVerificationEmailText(username, verifyURL string) string {
 
 Hi %s,
 
-Please click the link below to verify your email address:
+Please open the link below, then confirm on the page it opens, to verify your email address:
 
 %s
 
@@ -145,7 +148,18 @@ If you didn't create an account, you can safely ignore this email.
 `, username, verifyURL)
 }
 
-// HandleVerifyEmail handles the email verification link click.
+// invalidVerificationLink is the message for a link that is unknown, used or
+// expired.
+const invalidVerificationLink = "This verification link is invalid, has already been used, or has expired. Please request a new verification email."
+
+// staleVerificationLink is the message for a link sent to an address the
+// account no longer holds.
+const staleVerificationLink = "This link was sent to an email address that is no longer on this account. Please request a new verification email."
+
+// HandleVerifyEmail handles the email verification link click (GET). It only
+// shows a confirmation page: verifying is a POST (HandleVerifyEmailPost), so
+// link-following mail scanners verify nothing, and the reader sees which
+// account and address they are confirming.
 func (s *Server) HandleVerifyEmail(w http.ResponseWriter, r *http.Request) {
 	token := r.URL.Query().Get("token")
 	if token == "" {
@@ -153,34 +167,90 @@ func (s *Server) HandleVerifyEmail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Hash the token for lookup
-	tokenHash := hashToken(token)
-
-	// Look up the token
-	emailToken, err := s.datastore.Q.GetEmailToken(r.Context(), db.GetEmailTokenParams{
-		TokenHash: tokenHash,
-		TokenType: tokenTypeVerification,
-	})
+	view, err := s.datastore.Q.GetVerificationTokenView(r.Context(), hashToken(token))
 	if err != nil {
-		log.Printf("Email verification failed - token not found: %v", err)
-		s.renderError(w, http.StatusBadRequest, "Invalid or Expired Link", "This verification link is invalid, has already been used, or has expired. Please request a new verification email.", "")
+		if !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("HandleVerifyEmail: look up token: %v", err)
+		}
+		s.renderError(w, http.StatusBadRequest, "Invalid or Expired Link", invalidVerificationLink, "")
+		return
+	}
+	if !view.TokenEmail.Valid {
+		// Issued before links were bound to an address (by a pod still on the
+		// previous release); it can't verify anything, so treat it as invalid.
+		s.renderError(w, http.StatusBadRequest, "Invalid or Expired Link", invalidVerificationLink, "")
+		return
+	}
+	if !view.AddressCurrent {
+		s.renderError(w, http.StatusBadRequest, "Email Address Changed", staleVerificationLink, "")
 		return
 	}
 
-	// Mark the token as used
-	if err := s.datastore.Q.MarkEmailTokenUsed(r.Context(), emailToken.ID); err != nil {
-		log.Printf("Failed to mark email token as used: %v", err)
-		// Continue anyway - the verification should still succeed
+	// The page carries the token; keep it out of caches.
+	w.Header().Set("Cache-Control", "no-store")
+
+	_ = views.VerifyEmail(views.VerifyEmailView{
+		Token:     token,
+		Email:     view.TokenEmail.String,
+		Username:  view.Username,
+		CSRFToken: s.ensureCSRFToken(w, r),
+	}).Render(r.Context(), w)
+}
+
+// HandleVerifyEmailPost verifies the account's email. The token is spent and
+// the account marked verified in one transaction, and only if the account
+// still holds the address the token was sent to -- so a link for one address
+// can never verify another, however the email was changed in between.
+func (s *Server) HandleVerifyEmailPost(w http.ResponseWriter, r *http.Request) {
+	token := r.PostFormValue("token")
+	if token == "" {
+		s.renderError(w, http.StatusBadRequest, "Invalid Verification Link", "The verification link is invalid or malformed.", "")
+		return
 	}
 
-	// Mark the user's email as verified
-	if err := s.datastore.Q.SetEmailVerified(r.Context(), emailToken.UserID); err != nil {
-		log.Printf("Failed to set email verified: %v", err)
+	tx, err := s.datastore.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		log.Printf("HandleVerifyEmailPost: begin: %v", err)
 		s.renderError(w, http.StatusInternalServerError, "Verification Failed", "An error occurred while verifying your email. Please try again later.", "")
 		return
 	}
+	defer func() { _ = tx.Rollback() }()
+	q := s.datastore.Q.WithTx(tx)
 
-	// Redirect to login with success message
+	spent, err := q.ConsumeVerificationToken(r.Context(), hashToken(token))
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("HandleVerifyEmailPost: consume token: %v", err)
+		}
+		s.renderError(w, http.StatusBadRequest, "Invalid or Expired Link", invalidVerificationLink, "")
+		return
+	}
+	if !spent.Email.Valid {
+		// Unbound (see HandleVerifyEmail): it can't verify anything. Returning
+		// rolls the consume back, which is harmless; the token expires.
+		s.renderError(w, http.StatusBadRequest, "Invalid or Expired Link", invalidVerificationLink, "")
+		return
+	}
+	verified, err := q.SetEmailVerifiedForAddress(r.Context(), db.SetEmailVerifiedForAddressParams{
+		UserID: spent.UserID,
+		Email:  spent.Email.String,
+	})
+	if err != nil {
+		log.Printf("HandleVerifyEmailPost: set verified: %v", err)
+		s.renderError(w, http.StatusInternalServerError, "Verification Failed", "An error occurred while verifying your email. Please try again later.", "")
+		return
+	}
+	// Commit even when nothing was verified: the stale token stays spent.
+	if err := tx.Commit(); err != nil {
+		log.Printf("HandleVerifyEmailPost: commit: %v", err)
+		s.renderError(w, http.StatusInternalServerError, "Verification Failed", "An error occurred while verifying your email. Please try again later.", "")
+		return
+	}
+	if verified == 0 {
+		s.renderError(w, http.StatusBadRequest, "Email Address Changed", staleVerificationLink, "")
+		return
+	}
+
 	http.Redirect(w, r, "/oauth/login?email_verified=true", http.StatusFound)
 }
 
