@@ -1,6 +1,9 @@
 package httpserver
 
-import "net/http"
+import (
+	"net/http"
+	"strings"
+)
 
 // securityHeadersMiddleware sets baseline security headers on every response. This
 // matters most for the login and consent pages: an IdP's consent screen is the
@@ -43,6 +46,16 @@ func securityHeadersMiddleware(secure bool) func(http.Handler) http.Handler {
 			// tokens in the query string -- via the Referer header when a page
 			// links out to a third party.
 			h.Set("Referrer-Policy", "no-referrer")
+
+			// Nothing but static assets may be cached: the MFA setup page shows
+			// the live TOTP secret, the reset page carries the reset token, and
+			// account pages show personal data, none of which should outlive the
+			// response in a browser or proxy cache (or reappear on Back after
+			// logout). Set before next, so a handler that deliberately chooses its
+			// own policy (JWKS) overrides it.
+			if !strings.HasPrefix(r.URL.Path, staticPathPrefix) {
+				h.Set("Cache-Control", "no-store")
+			}
 
 			if secure {
 				// 2 years, apply to subdomains. Only sent over HTTPS/behind TLS;
