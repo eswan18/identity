@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"database/sql"
+	"fmt"
 	"log"
 	"net/http"
 	"time"
@@ -167,34 +168,39 @@ func (s *Server) HandleMFASetupPost(w http.ResponseWriter, r *http.Request) {
 	}
 	s.clearMFAAttempts(user.ID)
 
-	// Enable MFA for the user using the server-stored secret.
-	if err := s.datastore.Q.EnableMFA(r.Context(), db.EnableMFAParams{
-		ID:        user.ID,
-		MfaSecret: sql.NullString{String: pending.Secret, Valid: true},
-	}); err != nil {
+	// Enabling MFA is a credential change: whatever signed in with the password
+	// alone must sign in again with the second factor. End every other session
+	// (and MFA login challenge), every unexchanged authorization code and every
+	// token. The session that enabled MFA is kept, unlike a password change,
+	// which signs out even its own: this one has just proven both the password
+	// and the new factor.
+	cleanup := credentialCleanup{sessions: true, codes: true, tokens: true}
+	if cookie, err := r.Cookie("session_id"); err == nil {
+		cleanup.keepSessionID = cookie.Value
+	}
+	// Enable MFA with the server-stored secret, consume that pending secret
+	// (single use), and do the cleanup, in one transaction: MFA is never on
+	// with the old sessions and tokens still alive.
+	err = s.inTx(r.Context(), func(q *db.Queries) error {
+		if err := q.EnableMFA(r.Context(), db.EnableMFAParams{
+			ID:        user.ID,
+			MfaSecret: sql.NullString{String: pending.Secret, Valid: true},
+		}); err != nil {
+			return fmt.Errorf("enable MFA: %w", err)
+		}
+		if err := q.DeleteMFAEnrollmentPending(r.Context(), user.ID); err != nil {
+			return fmt.Errorf("delete pending MFA secret: %w", err)
+		}
+		return endCredentials(r.Context(), q, user.ID, cleanup)
+	})
+	if err != nil {
 		log.Printf("[ERROR] HandleMFASetupPost: Failed to enable MFA: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
 		s.renderMFASetupPage(w, r, user.Username, pending.Secret, "Failed to enable MFA. Please try again.")
 		return
 	}
 
-	// Consume the pending enrollment secret (single use).
-	if err := s.datastore.Q.DeleteMFAEnrollmentPending(r.Context(), user.ID); err != nil {
-		log.Printf("[ERROR] HandleMFASetupPost: Failed to delete pending MFA secret: %v", err)
-	}
-
 	s.debugf("HandleMFASetupPost: MFA enabled for user: %s", user.Username)
-
-	// Enabling MFA is a credential change: whatever signed in with the password
-	// alone must sign in again with the second factor. End every other session,
-	// every unexchanged authorization code and every token. The session that
-	// enabled MFA is kept, unlike a password change, which signs out even its
-	// own: this one has just proven both the password and the new factor.
-	// Failures are logged: MFA is already enabled.
-	keep := credentialCleanup{sessions: true, codes: true, tokens: true}
-	if cookie, err := r.Cookie("session_id"); err == nil {
-		keep.keepSessionID = cookie.Value
-	}
-	s.endCredentials(r.Context(), "HandleMFASetupPost", user.ID, keep)
 
 	// Redirect to account settings with success message
 	http.Redirect(w, r, "/oauth/account-settings?mfa_enabled=true", http.StatusFound)
@@ -289,8 +295,17 @@ func (s *Server) HandleMFADisablePost(w http.ResponseWriter, r *http.Request) {
 	}
 	s.clearMFAAttempts(user.ID)
 
-	// Disable MFA
-	err = s.datastore.Q.DisableMFA(r.Context(), user.ID)
+	// Disable MFA. Disabling it is a credential change too, so, as with the
+	// others, no authorization code issued before it can be exchanged after
+	// it; the codes go in the same transaction. Sessions and tokens are left
+	// alone: they were established with a stronger sign-in than the account
+	// now requires.
+	err = s.inTx(r.Context(), func(q *db.Queries) error {
+		if err := q.DisableMFA(r.Context(), user.ID); err != nil {
+			return fmt.Errorf("disable MFA: %w", err)
+		}
+		return endCredentials(r.Context(), q, user.ID, credentialCleanup{codes: true})
+	})
 	if err != nil {
 		log.Printf("[ERROR] HandleMFADisablePost: Failed to disable MFA: %v", err)
 		s.renderAccountSettings(w, r, views.AccountSettingsView{
@@ -303,12 +318,6 @@ func (s *Server) HandleMFADisablePost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.debugf("HandleMFADisablePost: MFA disabled for user: %s", user.Username)
-
-	// Disabling MFA is a credential change too, so, as with the others, no
-	// authorization code issued before it can be exchanged after it. Sessions
-	// and tokens are left alone: they were established with a stronger sign-in
-	// than the account now requires.
-	s.endCredentials(r.Context(), "HandleMFADisablePost", user.ID, credentialCleanup{codes: true})
 
 	// Redirect to account settings with success message
 	http.Redirect(w, r, "/oauth/account-settings?mfa_disabled=true", http.StatusFound)

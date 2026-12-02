@@ -667,6 +667,19 @@ func (q *Queries) DeleteUserEmailTokens(ctx context.Context, arg DeleteUserEmail
 	return err
 }
 
+const deleteUserMFAPending = `-- name: DeleteUserMFAPending :exec
+DELETE FROM auth_mfa_pending WHERE user_id = $1
+`
+
+// Every MFA login challenge one user has open: each is a password check
+// already passed, waiting only for a TOTP code. Deleted with the user's
+// sessions, so a challenge opened with the old password cannot become a
+// session after a password change.
+func (q *Queries) DeleteUserMFAPending(ctx context.Context, userID uuid.UUID) error {
+	_, err := q.db.ExecContext(ctx, deleteUserMFAPending, userID)
+	return err
+}
+
 const deleteUserPasswordResetTokens = `-- name: DeleteUserPasswordResetTokens :exec
 DELETE FROM auth_email_tokens
 WHERE user_id = $1

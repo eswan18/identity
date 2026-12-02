@@ -176,10 +176,12 @@ func (s *Server) HandleDeleteAccountPost(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Cut off every app and every browser now, and every authorization code
-	// and password-reset link in flight. Failures here are logged, not fatal:
-	// the account is already inactive.
-	s.endCredentials(r.Context(), "HandleDeleteAccountPost", user.ID, signOutEverywhere)
+	// Cut off every app and every browser now, and every authorization code,
+	// MFA login challenge and password-reset link in flight. Best-effort, as
+	// for deactivation: the account is already inactive, and the refresh grant
+	// and the code exchange both reject an inactive user, so a failure here is
+	// logged, not fatal.
+	s.endCredentialsBestEffort(r.Context(), "HandleDeleteAccountPost", user.ID, signOutEverywhere)
 	http.SetCookie(w, &http.Cookie{
 		Name:     "session_id",
 		Value:    "",

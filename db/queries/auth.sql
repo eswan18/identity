@@ -523,6 +523,13 @@ WHERE id = $1 AND expires_at > now();
 -- name: DeleteMFAPending :exec
 DELETE FROM auth_mfa_pending WHERE id = $1;
 
+-- name: DeleteUserMFAPending :exec
+-- Every MFA login challenge one user has open: each is a password check
+-- already passed, waiting only for a TOTP code. Deleted with the user's
+-- sessions, so a challenge opened with the old password cannot become a
+-- session after a password change.
+DELETE FROM auth_mfa_pending WHERE user_id = $1;
+
 -- name: DeleteExpiredMFAPending :exec
 DELETE FROM auth_mfa_pending WHERE expires_at <= now();
 

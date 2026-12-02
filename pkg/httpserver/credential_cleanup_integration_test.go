@@ -5,6 +5,7 @@ package httpserver
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -218,8 +219,10 @@ func (s *OAuthFlowSuite) TestCodeDiesOnPasswordChange() {
 }
 
 // TestCodeDiesOnCredentialChange covers the other changes that end codes in
-// flight. A code of another user's, issued at the same moment, must still
-// redeem: it shows the exchange works, and that the cleanup is the user's own.
+// flight. For each, the user's code row is gone, and presenting it is refused
+// as invalid_grant. A code of another user's, issued at the same moment, must
+// still redeem: it shows the exchange works, and that the cleanup is the
+// user's own.
 func (s *OAuthFlowSuite) TestCodeDiesOnCredentialChange() {
 	cases := []struct {
 		name   string
@@ -229,6 +232,11 @@ func (s *OAuthFlowSuite) TestCodeDiesOnCredentialChange() {
 			link := s.mustInsertResetToken(user)
 			s.Require().Equal(http.StatusFound, s.resetPassword(link, "Reset-"+s.mustGenerateRandomString(16)))
 		}},
+		// For the two closures the code exchange also refuses an inactive user's
+		// code, so the exchange alone would pass without the cleanup; what these
+		// two show is that the row is deleted, and that a dead code is refused
+		// cleanly as invalid_grant, not as the server_error an inactive user's
+		// code used to produce.
 		{"deactivation", func(user UserWithPassword) {
 			status, _ := s.postAccountForm(s.mustSignInAs(user), "/oauth/deactivate-account", url.Values{"password": {user.Password}})
 			s.Require().Equal(http.StatusFound, status, "deactivation should succeed")
@@ -257,6 +265,7 @@ func (s *OAuthFlowSuite) TestCodeDiesOnCredentialChange() {
 
 			c.change(user)
 
+			s.False(s.codeExists(code), "the user's unexchanged code must be deleted")
 			status, oauthErr := s.exchangeCode(client, code, scv)
 			s.Equal(http.StatusBadRequest, status)
 			s.Equal("invalid_grant", oauthErr, "the user's code must not survive the change")
@@ -361,4 +370,136 @@ func (s *OAuthFlowSuite) TestMFAEnableEndsOtherCredentials() {
 	status, oauthErr := s.exchangeCode(client, code, scv)
 	s.Equal(http.StatusBadRequest, status)
 	s.Equal("invalid_grant", oauthErr, "a code issued before MFA was enabled must not be exchanged after it")
+}
+
+// codeExists reports whether an authorization code row is still stored.
+func (s *OAuthFlowSuite) codeExists(code string) bool {
+	s.T().Helper()
+	var n int
+	s.Require().NoError(s.datastore.DB.QueryRowContext(s.T().Context(),
+		`SELECT count(*) FROM oauth_authorization_codes WHERE code = $1`, code).Scan(&n))
+	return n > 0
+}
+
+// TestMFAChallengeDiesOnPasswordReset: signing in to an MFA account with the
+// password opens a challenge (auth_mfa_pending) that one TOTP code turns into
+// a session. Before, a challenge opened with the old password survived a
+// reset, so whoever held the old password and a code could finish signing in
+// after the owner had reset it.
+func (s *OAuthFlowSuite) TestMFAChallengeDiesOnPasswordReset() {
+	user, totpSecret, client := s.mustCreateMFAUser()
+	csrfToken, csrfCookie := fetchCSRFToken(s.T(), s.httpClient, testBaseURL+"/oauth/login")
+	pendingID := s.mustReachMFAStep(user, client, csrfToken, csrfCookie)
+
+	link := s.mustInsertResetToken(user)
+	s.Require().Equal(http.StatusFound, s.resetPassword(link, "Reset-"+s.mustGenerateRandomString(16)))
+
+	var open int
+	s.Require().NoError(s.datastore.DB.QueryRowContext(s.T().Context(),
+		`SELECT count(*) FROM auth_mfa_pending WHERE user_id = $1`, user.ID).Scan(&open))
+	s.Zero(open, "the reset must delete the user's open MFA challenges")
+
+	code, err := generateTOTPCode(totpSecret)
+	s.Require().NoError(err)
+	browser := s.newBrowser()
+	resp := s.postFormOn(browser, testBaseURL+"/oauth/mfa", csrfToken, csrfCookie, url.Values{
+		"pending_id": {pendingID},
+		"code":       {code},
+	})
+	resp.Body.Close()
+	for _, c := range resp.Cookies() {
+		s.False(c.Name == "session_id" && c.Value != "", "completing a pre-reset MFA challenge must not set a session")
+	}
+	s.False(s.signedIn(browser), "a challenge opened with the old password must not become a session")
+}
+
+// failSessionDeletesFor makes every delete of user's sessions fail, until the
+// returned func is called, so a test can see a cleanup failure's effect.
+func (s *OAuthFlowSuite) failSessionDeletesFor(user UserWithPassword) func() {
+	s.T().Helper()
+	ctx := s.T().Context()
+	_, err := s.datastore.DB.ExecContext(ctx, fmt.Sprintf(`
+CREATE FUNCTION test_fail_session_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF OLD.user_id = '%s' THEN
+		RAISE EXCEPTION 'injected session delete failure';
+	END IF;
+	RETURN OLD;
+END $$`, user.ID))
+	s.Require().NoError(err)
+	_, err = s.datastore.DB.ExecContext(ctx, `CREATE TRIGGER test_fail_session_delete
+BEFORE DELETE ON auth_sessions FOR EACH ROW EXECUTE FUNCTION test_fail_session_delete()`)
+	s.Require().NoError(err)
+	return func() {
+		_, err := s.datastore.DB.ExecContext(ctx, `DROP TRIGGER test_fail_session_delete ON auth_sessions`)
+		s.Require().NoError(err)
+		_, err = s.datastore.DB.ExecContext(ctx, `DROP FUNCTION test_fail_session_delete()`)
+		s.Require().NoError(err)
+	}
+}
+
+// TestCredentialChangeIsAllOrNothing: a change and its cleanup commit
+// together. Before, a failed cleanup was only logged, and the user was told
+// they had been signed out everywhere when they had not.
+func (s *OAuthFlowSuite) TestCredentialChangeIsAllOrNothing() {
+	s.Run("password change", func() {
+		user := s.mustCredentialUser()
+		link := s.mustInsertResetToken(user)
+		browser := s.mustSignInAs(user)
+		restore := s.failSessionDeletesFor(user)
+		newPassword := "Changed-" + s.mustGenerateRandomString(16)
+		status, _ := s.postAccountForm(browser, "/oauth/change-password", url.Values{
+			"current_password": {user.Password},
+			"new_password":     {newPassword},
+			"confirm_password": {newPassword},
+		})
+		restore()
+
+		s.Equal(http.StatusInternalServerError, status, "a failed cleanup fails the change")
+		stored, err := s.datastore.Q.GetUserByID(s.T().Context(), user.ID)
+		s.Require().NoError(err)
+		s.Equal(user.PasswordHash, stored.PasswordHash, "the password must be unchanged")
+		s.Equal(1, s.resetTokenCount(user), "nothing else was cleaned up either")
+		s.True(s.signedIn(browser))
+		s.Equal(http.StatusFound, s.resetPassword(link, "Reset-"+s.mustGenerateRandomString(16)),
+			"the reset link still works, since the password never changed")
+	})
+
+	s.Run("MFA enable", func() {
+		user := s.mustCredentialUser()
+		browser := s.mustSignInAs(user)
+		elsewhere := s.mustSignInAs(user) // a session for the cleanup to (fail to) delete
+		secret := s.mustStartMFASetup(browser, user)
+		totpCode, err := generateTOTPCode(secret)
+		s.Require().NoError(err)
+		restore := s.failSessionDeletesFor(user)
+		status, _ := s.postAccountForm(browser, "/oauth/mfa-setup", url.Values{
+			"code": {totpCode}, "password": {user.Password},
+		})
+		restore()
+
+		s.Equal(http.StatusInternalServerError, status, "a failed cleanup fails the enrollment")
+		s.False(s.mfaEnabled(user), "MFA must not be on with the old sessions still alive")
+		s.True(s.signedIn(elsewhere))
+	})
+}
+
+// TestCodeOlderThanPasswordIsRefused: a code issued before the password last
+// changed is refused at the exchange even if it escaped the delete (a request
+// racing the change's transaction). Simulated by changing password_changed_at
+// with no cleanup at all.
+func (s *OAuthFlowSuite) TestCodeOlderThanPasswordIsRefused() {
+	client := s.mustTrustedCodeClient()
+	user := s.mustCredentialUser()
+	before, beforeSCV := s.mustInsertCode(client, user)
+	_, err := s.datastore.DB.ExecContext(s.T().Context(),
+		`UPDATE auth_users SET password_changed_at = now() WHERE id = $1`, user.ID)
+	s.Require().NoError(err)
+	after, afterSCV := s.mustInsertCode(client, user)
+
+	status, oauthErr := s.exchangeCode(client, before, beforeSCV)
+	s.Equal(http.StatusBadRequest, status)
+	s.Equal("invalid_grant", oauthErr, "a code older than the password must be refused")
+	status, oauthErr = s.exchangeCode(client, after, afterSCV)
+	s.Equal(http.StatusOK, status, "a code issued after the change redeems (error %q)", oauthErr)
 }
