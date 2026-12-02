@@ -3,10 +3,13 @@ package auth
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/eswan18/identity/pkg/membudget"
 	"golang.org/x/crypto/argon2"
 )
 
@@ -164,5 +167,28 @@ func TestVerifyPasswordMalformedHash(t *testing.T) {
 				t.Errorf("expected an error for malformed hash %q, got nil", tc.hash)
 			}
 		})
+	}
+}
+
+// TestHashPassword_ReservesFromSharedBudget: hashing draws on the shared
+// memory budget, so when it is exhausted the hash is refused as busy instead
+// of allocating another 64MiB.
+func TestHashPassword_ReservesFromSharedBudget(t *testing.T) {
+	saved := membudget.Default
+	t.Cleanup(func() { membudget.Default = saved })
+	membudget.Default = membudget.New(argon2Bytes(memory), 10*time.Millisecond)
+
+	release, err := membudget.Default.Acquire(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	if _, err := HashPassword("correct horse battery staple"); !errors.Is(err, membudget.ErrBusy) {
+		t.Fatalf("HashPassword with the budget exhausted: got %v, want membudget.ErrBusy", err)
+	}
+	hash := "$argon2id$v=19$m=65536,t=3,p=2$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g"
+	if _, err := VerifyPassword("x", hash); !errors.Is(err, membudget.ErrBusy) {
+		t.Fatalf("VerifyPassword with the budget exhausted: got %v, want membudget.ErrBusy", err)
 	}
 }

@@ -103,15 +103,19 @@ func (s *Server) registerRoutes() {
 		r.Get("/logout", s.HandleLogout)
 
 		// Change avatar upload (POST only). Registered here, ahead of the CSRF
-		// group below, with its own explicit middleware chain - maxAvatarUploadBytes,
-		// THEN csrfMiddleware, THEN requireActiveUser - specifically so the
+		// group below, with its own explicit middleware chain - requireActiveUser,
+		// maxAvatarUploadBytes, THEN csrfMiddleware - specifically so the
 		// request-body size cap in maxAvatarUploadBytes takes effect before
 		// csrfMiddleware's r.FormValue call, which would otherwise trigger an
 		// unbounded multipart parse of this route's multipart/form-data body
 		// first. See maxAvatarUploadBytes in middleware.go for the full
 		// explanation. The GET variant has no body to bound, so it stays in the
 		// CSRF group below like every other account route.
-		r.With(s.maxAvatarUploadBytes, s.csrfMiddleware, s.requireActiveUser).
+		//
+		// requireActiveUser runs first of all: it reads only the session
+		// cookie, so a request from no one is refused before a byte of its
+		// body is parsed or any of the upload budget is spent on it.
+		r.With(s.requireActiveUser, s.maxAvatarUploadBytes, s.csrfMiddleware).
 			Post("/change-avatar", s.HandleChangeAvatarPost)
 
 		// --- Browser, session-cookie form endpoints (CSRF protected) ---

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/eswan18/identity/pkg/membudget"
 	"golang.org/x/crypto/argon2"
 )
 
@@ -18,12 +19,25 @@ const (
 	saltLength  = 16
 )
 
-// HashPassword hashes a password using argon2id
+// argon2Bytes is the memory one argon2id call with memory parameter m (in
+// KiB, as argon2 counts it) allocates.
+func argon2Bytes(m uint32) int64 { return int64(m) * 1024 }
+
+// HashPassword hashes a password using argon2id.
+//
+// The hash's memory is reserved from membudget.Default first; when the budget
+// stays full it returns membudget.ErrBusy, which callers report through their
+// ordinary error path (the request fails and can simply be retried).
 func HashPassword(password string) (string, error) {
 	salt := make([]byte, saltLength)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
+	release, err := membudget.Default.Acquire(argon2Bytes(memory))
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	hash := argon2.IDKey([]byte(password), salt, iterations, memory, parallelism, keyLength)
 
 	// Encode to base64
@@ -35,7 +49,8 @@ func HashPassword(password string) (string, error) {
 		argon2.Version, memory, iterations, parallelism, b64Salt, b64Hash), nil
 }
 
-// VerifyPassword verifies a password against an encoded hash
+// VerifyPassword verifies a password against an encoded hash. Like
+// HashPassword it reserves the hash's memory from membudget.Default first.
 func VerifyPassword(password, encodedHash string) (bool, error) {
 	// Parse the encoded hash
 	parts := strings.Split(encodedHash, "$")
@@ -77,6 +92,11 @@ func VerifyPassword(password, encodedHash string) (bool, error) {
 	// package's current constants, so that changing the current
 	// memory/iterations/parallelism defaults doesn't break verification
 	// of existing hashes.
+	release, err := membudget.Default.Acquire(argon2Bytes(hashMemory))
+	if err != nil {
+		return false, err
+	}
+	defer release()
 	otherHash := argon2.IDKey([]byte(password), salt, hashIterations, hashMemory, hashParallelism, uint32(len(hash)))
 	return subtle.ConstantTimeCompare(hash, otherHash) == 1, nil
 }
