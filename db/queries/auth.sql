@@ -216,6 +216,13 @@ ON CONFLICT DO NOTHING;
 DELETE FROM oauth_client_resources
 WHERE client_id = $1 AND resource_id = $2;
 
+-- Bearer secrets -- authorization codes, refresh tokens, session IDs and
+-- MFA-pending IDs -- are stored as bearer_hash(value) (migration 000018), so a
+-- copy of the database cannot be used to act as anyone. Every query here takes
+-- the raw value and hashes it itself; Go code never hashes. Any new query
+-- that writes or looks up one of these columns must do the same, and a value
+-- read back from such a column is a hash, never something to pass to another
+-- of these queries.
 -- name: InsertAuthorizationCode :exec
 INSERT INTO oauth_authorization_codes (
   code,
@@ -229,12 +236,12 @@ INSERT INTO oauth_authorization_codes (
   nonce,
   resource
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10);
+VALUES (bearer_hash(sqlc.arg(code)::text), $1, $2, $3, $4, $5, $6, $7, $8, $9);
 
 -- name: GetAuthorizationCode :one
 SELECT *
 FROM oauth_authorization_codes
-WHERE code = $1;
+WHERE code = bearer_hash(sqlc.arg(code)::text);
 
 -- name: ConsumeAuthorizationCode :execrows
 -- Atomically consume an authorization code. Returns 1 if the code was consumed,
@@ -242,7 +249,7 @@ WHERE code = $1;
 -- count to prevent token issuance on a replayed code — see RFC 6749 §10.5.
 UPDATE oauth_authorization_codes
 SET consumed_at = now()
-WHERE code = $1 AND consumed_at IS NULL;
+WHERE code = bearer_hash(sqlc.arg(code)::text) AND consumed_at IS NULL;
 
 -- name: InsertToken :one
 -- family_id is the refresh-token family (lineage) the row belongs to: started
@@ -260,7 +267,7 @@ INSERT INTO oauth_tokens (
   resource,
   family_id
 )
-VALUES ($1, $2, $3, $4, $5, COALESCE(sqlc.narg(token_type)::text, 'bearer'), $6, $7, sqlc.narg(resource), sqlc.narg(family_id))
+VALUES ($1, bearer_hash(sqlc.narg(refresh_token)::text), $2, $3, $4, COALESCE(sqlc.narg(token_type)::text, 'bearer'), $5, $6, sqlc.narg(resource), sqlc.narg(family_id))
 RETURNING *;
 
 -- name: InsertTokenIfConsented :one
@@ -298,7 +305,7 @@ INSERT INTO oauth_tokens (
 )
 SELECT
   sqlc.narg(access_token)::text,
-  sqlc.narg(refresh_token)::text,
+  bearer_hash(sqlc.narg(refresh_token)::text),
   sqlc.arg(user_id)::uuid,
   sqlc.arg(client_id)::uuid,
   sqlc.arg(scope)::text[],
@@ -320,7 +327,7 @@ WHERE access_token = $1
 -- name: GetTokenByRefreshToken :one
 SELECT *
 FROM oauth_tokens
-WHERE refresh_token = $1
+WHERE refresh_token = bearer_hash(sqlc.arg(refresh_token)::text)
   AND revoked_at IS NULL;
 
 -- name: GetTokenByRefreshTokenIncludingRevoked :one
@@ -330,7 +337,7 @@ WHERE refresh_token = $1
 -- other is just dead.
 SELECT *
 FROM oauth_tokens
-WHERE refresh_token = $1;
+WHERE refresh_token = bearer_hash(sqlc.arg(refresh_token)::text);
 
 -- name: RotateRefreshToken :execrows
 -- Atomically spend a refresh token on a refresh. Returns 1 if this call spent
@@ -344,7 +351,7 @@ UPDATE oauth_tokens
 SET revoked_at = now(),
     revoked_reason = 'rotated',
     family_id = COALESCE(family_id, sqlc.arg(family_id)::uuid)
-WHERE refresh_token = $1
+WHERE refresh_token = bearer_hash(sqlc.arg(refresh_token)::text)
   AND revoked_at IS NULL;
 
 -- name: RevokeTokenFamily :execrows
@@ -364,7 +371,7 @@ WHERE family_id = sqlc.arg(family_id)::uuid
 UPDATE oauth_tokens
 SET revoked_at = now(),
     revoked_reason = sqlc.arg(reason)::text
-WHERE refresh_token = $1
+WHERE refresh_token = bearer_hash(sqlc.arg(refresh_token)::text)
   AND revoked_at IS NULL;
 
 -- name: RevokeTokenByAccessToken :exec
@@ -383,17 +390,17 @@ WHERE user_id = $1
 
 -- name: CreateSession :exec
 INSERT INTO auth_sessions (id, user_id, expires_at)
-VALUES ($1, $2, $3);
+VALUES (bearer_hash(sqlc.arg(id)::text), $1, $2);
 
 -- name: GetSession :one
 SELECT *
 FROM auth_sessions
-WHERE id = $1
+WHERE id = bearer_hash(sqlc.arg(id)::text)
   AND expires_at > now();
 
 -- name: DeleteSession :exec
 DELETE FROM auth_sessions
-WHERE id = $1;
+WHERE id = bearer_hash(sqlc.arg(id)::text);
 
 -- name: DeleteAllUserSessions :exec
 DELETE FROM auth_sessions
@@ -507,14 +514,14 @@ WHERE id = $1;
 -- (NULL outside an OAuth flow). The table's older per-parameter columns are
 -- no longer written or read; see migration 000013.
 INSERT INTO auth_mfa_pending (id, user_id, authorize_query, expires_at)
-VALUES ($1, $2, $3, $4);
+VALUES (bearer_hash(sqlc.arg(id)::text), $1, $2, $3);
 
 -- name: GetMFAPending :one
 SELECT id, user_id, authorize_query, created_at, expires_at FROM auth_mfa_pending
-WHERE id = $1 AND expires_at > now();
+WHERE id = bearer_hash(sqlc.arg(id)::text) AND expires_at > now();
 
 -- name: DeleteMFAPending :exec
-DELETE FROM auth_mfa_pending WHERE id = $1;
+DELETE FROM auth_mfa_pending WHERE id = bearer_hash(sqlc.arg(id)::text);
 
 -- name: DeleteExpiredMFAPending :exec
 DELETE FROM auth_mfa_pending WHERE expires_at <= now();

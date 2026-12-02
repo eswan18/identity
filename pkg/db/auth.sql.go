@@ -57,7 +57,7 @@ func (q *Queries) ClientMayRequestResource(ctx context.Context, arg ClientMayReq
 const consumeAuthorizationCode = `-- name: ConsumeAuthorizationCode :execrows
 UPDATE oauth_authorization_codes
 SET consumed_at = now()
-WHERE code = $1 AND consumed_at IS NULL
+WHERE code = bearer_hash($1::text) AND consumed_at IS NULL
 `
 
 // Atomically consume an authorization code. Returns 1 if the code was consumed,
@@ -186,14 +186,14 @@ func (q *Queries) CreateMFAEnrollmentPending(ctx context.Context, arg CreateMFAE
 
 const createMFAPending = `-- name: CreateMFAPending :exec
 INSERT INTO auth_mfa_pending (id, user_id, authorize_query, expires_at)
-VALUES ($1, $2, $3, $4)
+VALUES (bearer_hash($4::text), $1, $2, $3)
 `
 
 type CreateMFAPendingParams struct {
-	ID             string         `json:"id"`
 	UserID         uuid.UUID      `json:"user_id"`
 	AuthorizeQuery sql.NullString `json:"authorize_query"`
 	ExpiresAt      time.Time      `json:"expires_at"`
+	ID             string         `json:"id"`
 }
 
 // authorize_query is the original /oauth/authorize request's query string
@@ -201,10 +201,10 @@ type CreateMFAPendingParams struct {
 // no longer written or read; see migration 000013.
 func (q *Queries) CreateMFAPending(ctx context.Context, arg CreateMFAPendingParams) error {
 	_, err := q.db.ExecContext(ctx, createMFAPending,
-		arg.ID,
 		arg.UserID,
 		arg.AuthorizeQuery,
 		arg.ExpiresAt,
+		arg.ID,
 	)
 	return err
 }
@@ -329,17 +329,17 @@ func (q *Queries) CreatePasswordResetToken(ctx context.Context, arg CreatePasswo
 
 const createSession = `-- name: CreateSession :exec
 INSERT INTO auth_sessions (id, user_id, expires_at)
-VALUES ($1, $2, $3)
+VALUES (bearer_hash($3::text), $1, $2)
 `
 
 type CreateSessionParams struct {
-	ID        string    `json:"id"`
 	UserID    uuid.UUID `json:"user_id"`
 	ExpiresAt time.Time `json:"expires_at"`
+	ID        string    `json:"id"`
 }
 
 func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) error {
-	_, err := q.db.ExecContext(ctx, createSession, arg.ID, arg.UserID, arg.ExpiresAt)
+	_, err := q.db.ExecContext(ctx, createSession, arg.UserID, arg.ExpiresAt, arg.ID)
 	return err
 }
 
@@ -502,7 +502,7 @@ func (q *Queries) DeleteMFAEnrollmentPending(ctx context.Context, userID uuid.UU
 }
 
 const deleteMFAPending = `-- name: DeleteMFAPending :exec
-DELETE FROM auth_mfa_pending WHERE id = $1
+DELETE FROM auth_mfa_pending WHERE id = bearer_hash($1::text)
 `
 
 func (q *Queries) DeleteMFAPending(ctx context.Context, id string) error {
@@ -535,7 +535,7 @@ func (q *Queries) DeleteOAuthResource(ctx context.Context, uri string) (int64, e
 
 const deleteSession = `-- name: DeleteSession :exec
 DELETE FROM auth_sessions
-WHERE id = $1
+WHERE id = bearer_hash($1::text)
 `
 
 func (q *Queries) DeleteSession(ctx context.Context, id string) error {
@@ -683,7 +683,7 @@ func (q *Queries) EraseUser(ctx context.Context, arg EraseUserParams) (int64, er
 const getAuthorizationCode = `-- name: GetAuthorizationCode :one
 SELECT code, user_id, client_id, redirect_uri, scope, code_challenge, code_challenge_method, expires_at, consumed_at, created_at, nonce, resource
 FROM oauth_authorization_codes
-WHERE code = $1
+WHERE code = bearer_hash($1::text)
 `
 
 func (q *Queries) GetAuthorizationCode(ctx context.Context, code string) (OauthAuthorizationCode, error) {
@@ -750,7 +750,7 @@ func (q *Queries) GetMFAEnrollmentPending(ctx context.Context, userID uuid.UUID)
 
 const getMFAPending = `-- name: GetMFAPending :one
 SELECT id, user_id, authorize_query, created_at, expires_at FROM auth_mfa_pending
-WHERE id = $1 AND expires_at > now()
+WHERE id = bearer_hash($1::text) AND expires_at > now()
 `
 
 type GetMFAPendingRow struct {
@@ -934,7 +934,7 @@ func (q *Queries) GetPasswordResetTokenByHash(ctx context.Context, tokenHash str
 const getSession = `-- name: GetSession :one
 SELECT id, user_id, expires_at, created_at
 FROM auth_sessions
-WHERE id = $1
+WHERE id = bearer_hash($1::text)
   AND expires_at > now()
 `
 
@@ -983,11 +983,11 @@ func (q *Queries) GetTokenByAccessToken(ctx context.Context, accessToken sql.Nul
 const getTokenByRefreshToken = `-- name: GetTokenByRefreshToken :one
 SELECT id, access_token, refresh_token, user_id, client_id, scope, token_type, expires_at, refresh_expires_at, revoked_at, created_at, resource, family_id, revoked_reason
 FROM oauth_tokens
-WHERE refresh_token = $1
+WHERE refresh_token = bearer_hash($1::text)
   AND revoked_at IS NULL
 `
 
-func (q *Queries) GetTokenByRefreshToken(ctx context.Context, refreshToken sql.NullString) (OauthToken, error) {
+func (q *Queries) GetTokenByRefreshToken(ctx context.Context, refreshToken string) (OauthToken, error) {
 	row := q.db.QueryRowContext(ctx, getTokenByRefreshToken, refreshToken)
 	var i OauthToken
 	err := row.Scan(
@@ -1012,14 +1012,14 @@ func (q *Queries) GetTokenByRefreshToken(ctx context.Context, refreshToken sql.N
 const getTokenByRefreshTokenIncludingRevoked = `-- name: GetTokenByRefreshTokenIncludingRevoked :one
 SELECT id, access_token, refresh_token, user_id, client_id, scope, token_type, expires_at, refresh_expires_at, revoked_at, created_at, resource, family_id, revoked_reason
 FROM oauth_tokens
-WHERE refresh_token = $1
+WHERE refresh_token = bearer_hash($1::text)
 `
 
 // The refresh grant's lookup. Unlike GetTokenByRefreshToken it returns revoked
 // rows too, because how a refresh token died decides what presenting it again
 // means: one revoked because it was rotated is a replay (reuse detection), any
 // other is just dead.
-func (q *Queries) GetTokenByRefreshTokenIncludingRevoked(ctx context.Context, refreshToken sql.NullString) (OauthToken, error) {
+func (q *Queries) GetTokenByRefreshTokenIncludingRevoked(ctx context.Context, refreshToken string) (OauthToken, error) {
 	row := q.db.QueryRowContext(ctx, getTokenByRefreshTokenIncludingRevoked, refreshToken)
 	var i OauthToken
 	err := row.Scan(
@@ -1271,11 +1271,10 @@ INSERT INTO oauth_authorization_codes (
   nonce,
   resource
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+VALUES (bearer_hash($10::text), $1, $2, $3, $4, $5, $6, $7, $8, $9)
 `
 
 type InsertAuthorizationCodeParams struct {
-	Code                string         `json:"code"`
 	UserID              uuid.UUID      `json:"user_id"`
 	ClientID            uuid.UUID      `json:"client_id"`
 	RedirectUri         string         `json:"redirect_uri"`
@@ -1285,11 +1284,18 @@ type InsertAuthorizationCodeParams struct {
 	ExpiresAt           time.Time      `json:"expires_at"`
 	Nonce               sql.NullString `json:"nonce"`
 	Resource            sql.NullString `json:"resource"`
+	Code                string         `json:"code"`
 }
 
+// Bearer secrets -- authorization codes, refresh tokens, session IDs and
+// MFA-pending IDs -- are stored as bearer_hash(value) (migration 000018), so a
+// copy of the database cannot be used to act as anyone. Every query here takes
+// the raw value and hashes it itself; Go code never hashes. Any new query
+// that writes or looks up one of these columns must do the same, and a value
+// read back from such a column is a hash, never something to pass to another
+// of these queries.
 func (q *Queries) InsertAuthorizationCode(ctx context.Context, arg InsertAuthorizationCodeParams) error {
 	_, err := q.db.ExecContext(ctx, insertAuthorizationCode,
-		arg.Code,
 		arg.UserID,
 		arg.ClientID,
 		arg.RedirectUri,
@@ -1299,6 +1305,7 @@ func (q *Queries) InsertAuthorizationCode(ctx context.Context, arg InsertAuthori
 		arg.ExpiresAt,
 		arg.Nonce,
 		arg.Resource,
+		arg.Code,
 	)
 	return err
 }
@@ -1316,18 +1323,18 @@ INSERT INTO oauth_tokens (
   resource,
   family_id
 )
-VALUES ($1, $2, $3, $4, $5, COALESCE($8::text, 'bearer'), $6, $7, $9, $10)
+VALUES ($1, bearer_hash($7::text), $2, $3, $4, COALESCE($8::text, 'bearer'), $5, $6, $9, $10)
 RETURNING id, access_token, refresh_token, user_id, client_id, scope, token_type, expires_at, refresh_expires_at, revoked_at, created_at, resource, family_id, revoked_reason
 `
 
 type InsertTokenParams struct {
 	AccessToken      sql.NullString `json:"access_token"`
-	RefreshToken     sql.NullString `json:"refresh_token"`
 	UserID           uuid.NullUUID  `json:"user_id"`
 	ClientID         uuid.UUID      `json:"client_id"`
 	Scope            []string       `json:"scope"`
 	ExpiresAt        time.Time      `json:"expires_at"`
 	RefreshExpiresAt sql.NullTime   `json:"refresh_expires_at"`
+	RefreshToken     sql.NullString `json:"refresh_token"`
 	TokenType        sql.NullString `json:"token_type"`
 	Resource         sql.NullString `json:"resource"`
 	FamilyID         uuid.NullUUID  `json:"family_id"`
@@ -1339,12 +1346,12 @@ type InsertTokenParams struct {
 func (q *Queries) InsertToken(ctx context.Context, arg InsertTokenParams) (OauthToken, error) {
 	row := q.db.QueryRowContext(ctx, insertToken,
 		arg.AccessToken,
-		arg.RefreshToken,
 		arg.UserID,
 		arg.ClientID,
 		pq.Array(arg.Scope),
 		arg.ExpiresAt,
 		arg.RefreshExpiresAt,
+		arg.RefreshToken,
 		arg.TokenType,
 		arg.Resource,
 		arg.FamilyID,
@@ -1393,7 +1400,7 @@ INSERT INTO oauth_tokens (
 )
 SELECT
   $1::text,
-  $2::text,
+  bearer_hash($2::text),
   $3::uuid,
   $4::uuid,
   $5::text[],
@@ -2003,14 +2010,14 @@ func (q *Queries) RevokeTokenByAccessToken(ctx context.Context, arg RevokeTokenB
 const revokeTokenByRefreshToken = `-- name: RevokeTokenByRefreshToken :execrows
 UPDATE oauth_tokens
 SET revoked_at = now(),
-    revoked_reason = $2::text
-WHERE refresh_token = $1
+    revoked_reason = $1::text
+WHERE refresh_token = bearer_hash($2::text)
   AND revoked_at IS NULL
 `
 
 type RevokeTokenByRefreshTokenParams struct {
-	RefreshToken sql.NullString `json:"refresh_token"`
-	Reason       string         `json:"reason"`
+	Reason       string `json:"reason"`
+	RefreshToken string `json:"refresh_token"`
 }
 
 // Every revocation records why in revoked_reason (see revocationReason in
@@ -2018,7 +2025,7 @@ type RevokeTokenByRefreshTokenParams struct {
 // Returns 1 if the token was revoked, 0 if it was already revoked (or doesn't
 // exist). A refresh spends its token with RotateRefreshToken, not this.
 func (q *Queries) RevokeTokenByRefreshToken(ctx context.Context, arg RevokeTokenByRefreshTokenParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, revokeTokenByRefreshToken, arg.RefreshToken, arg.Reason)
+	result, err := q.db.ExecContext(ctx, revokeTokenByRefreshToken, arg.Reason, arg.RefreshToken)
 	if err != nil {
 		return 0, err
 	}
@@ -2077,14 +2084,14 @@ const rotateRefreshToken = `-- name: RotateRefreshToken :execrows
 UPDATE oauth_tokens
 SET revoked_at = now(),
     revoked_reason = 'rotated',
-    family_id = COALESCE(family_id, $2::uuid)
-WHERE refresh_token = $1
+    family_id = COALESCE(family_id, $1::uuid)
+WHERE refresh_token = bearer_hash($2::text)
   AND revoked_at IS NULL
 `
 
 type RotateRefreshTokenParams struct {
-	RefreshToken sql.NullString `json:"refresh_token"`
-	FamilyID     uuid.UUID      `json:"family_id"`
+	FamilyID     uuid.UUID `json:"family_id"`
+	RefreshToken string    `json:"refresh_token"`
 }
 
 // Atomically spend a refresh token on a refresh. Returns 1 if this call spent
@@ -2095,7 +2102,7 @@ type RotateRefreshTokenParams struct {
 // A row from before reuse detection has no family; it gets the one its
 // replacement was minted into, so replaying it later finds that family.
 func (q *Queries) RotateRefreshToken(ctx context.Context, arg RotateRefreshTokenParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, rotateRefreshToken, arg.RefreshToken, arg.FamilyID)
+	result, err := q.db.ExecContext(ctx, rotateRefreshToken, arg.FamilyID, arg.RefreshToken)
 	if err != nil {
 		return 0, err
 	}

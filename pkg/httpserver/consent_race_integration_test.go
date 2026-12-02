@@ -69,9 +69,10 @@ func (s *OAuthFlowSuite) TestConsentRace_InsertFirstThenDisconnectRevokesIt() {
 	tx, err := s.datastore.DB.BeginTx(ctx, nil)
 	s.Require().NoError(err)
 	defer tx.Rollback()
-	inserted, err := s.datastore.Q.WithTx(tx).InsertTokenIfConsented(ctx, db.InsertTokenIfConsentedParams{
+	rawRefresh := s.mustGenerateRandomString(32) // the row stores only its hash
+	_, err = s.datastore.Q.WithTx(tx).InsertTokenIfConsented(ctx, db.InsertTokenIfConsentedParams{
 		AccessToken:      sql.NullString{String: uuid.NewString(), Valid: true},
-		RefreshToken:     sql.NullString{String: s.mustGenerateRandomString(32), Valid: true},
+		RefreshToken:     sql.NullString{String: rawRefresh, Valid: true},
 		UserID:           user.ID,
 		ClientID:         client.ID,
 		Scope:            []string{"openid"},
@@ -111,7 +112,7 @@ func (s *OAuthFlowSuite) TestConsentRace_InsertFirstThenDisconnectRevokesIt() {
 	s.Require().NoError(r.err)
 	s.True(r.disconnected)
 
-	row := s.tokenRow(inserted.RefreshToken.String)
+	row := s.tokenRow(rawRefresh)
 	s.True(row.RevokedAt.Valid, "the token committed under the lock is revoked by the disconnect")
 	s.Equal("user_disconnected", row.RevokedReason.String)
 	s.Zero(s.liveTokens(user, client))
