@@ -96,14 +96,18 @@ func (s *Server) loadClient(w http.ResponseWriter, r *http.Request) (ops.ClientD
 
 // loadEditableClient is loadClient for the edit paths: only clients
 // registered here are edited (a metadata-document client's details come from
-// its document).
+// its document). The rule is ops.CheckEditable, which ops.UpdateClient also
+// applies; checking here too answers before a form is read.
 func (s *Server) loadEditableClient(w http.ResponseWriter, r *http.Request) (ops.ClientDetail, bool) {
 	d, ok := s.loadClient(w, r)
-	if ok && d.Client.Kind != "registered" {
-		s.fail(w, r, http.StatusBadRequest, "a "+d.Client.Kind+" client can't be edited here")
+	if !ok {
 		return ops.ClientDetail{}, false
 	}
-	return d, ok
+	if err := ops.CheckEditable(d.Client); err != nil {
+		s.fail(w, r, http.StatusBadRequest, err.Error())
+		return ops.ClientDetail{}, false
+	}
+	return d, true
 }
 
 func (s *Server) handleClientShow(w http.ResponseWriter, r *http.Request) {
@@ -111,7 +115,7 @@ func (s *Server) handleClientShow(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if d.Client.Kind != "registered" {
+	if ops.CheckEditable(d.Client) != nil {
 		s.render(w, r, http.StatusOK, views.ClientReadOnly(s.page(d.Client.Name), d.Client))
 		return
 	}
