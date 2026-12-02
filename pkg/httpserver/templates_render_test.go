@@ -405,6 +405,11 @@ func TestPageTemplatesRenderMFASetup(t *testing.T) {
 		`name="csrf_token" value="csrf-mfasetup"`,
 		`src="data:image/png;base64,ZmFrZS1xci1kYXRh"`,
 		"JBSWY3DPEHPK3PXP",
+		// Enabling MFA needs the current password (HandleMFASetupPost).
+		`type="password"`,
+		`name="password"`,
+		`autocomplete="current-password"`,
+		`name="code"`,
 	)
 	if strings.Contains(html, "about:invalid") {
 		t.Errorf("QR code data URI was sanitized away; expected the raw data: URI, got:\n%s", html)

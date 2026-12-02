@@ -224,6 +224,31 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	// The account must still be open, and its password unchanged since the
+	// code was issued. A password change deletes the user's unexchanged codes
+	// (endCredentials), but only those committed when its delete runs: a code
+	// whose insert began before the change's transaction and committed after
+	// that delete slips past it. Its created_at is earlier than the new
+	// password_changed_at (both are the database's now(), so they share a
+	// clock), and this refuses it. Not covered: a code inserted after the
+	// change's transaction began, by a request that still saw a session the
+	// uncommitted transaction was deleting, and committed after the delete.
+	// Without the active check a deactivated user's code failed later, as a
+	// server_error, when token generation could not find the user.
+	codeUser, err := s.datastore.Q.GetUserByIDIncludingInactive(r.Context(), authCode.UserID)
+	if err != nil {
+		s.writeTokenError(w, "server_error", "Failed to verify user status")
+		return
+	}
+	if !codeUser.IsActive {
+		s.writeTokenError(w, "invalid_grant", "Account deactivated")
+		return
+	}
+	if codeUser.PasswordChangedAt.Valid && authCode.CreatedAt.Before(codeUser.PasswordChangedAt.Time) {
+		s.writeTokenError(w, "invalid_grant", "Authorization code was issued before the password changed")
+		return
+	}
+
 	// The resource was resolved at authorize time and recorded on the code.
 	// A resource parameter here is optional and may only repeat it (RFC 8707
 	// §2.2). Checked before the code is consumed, like the checks above, so a

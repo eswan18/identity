@@ -48,6 +48,18 @@ templ MFASetup(data MFASetupView) {
 		<form method="POST" action="/oauth/mfa-setup">
 			<input type="hidden" name="csrf_token" value={ data.CSRFToken }/>
 			<fieldset class="fieldset mb-4">
+				<label class="fieldset-label" for="password">Current Password</label>
+				<input
+					type="password"
+					id="password"
+					name="password"
+					placeholder="Enter your current password"
+					required
+					autocomplete="current-password"
+					class="input input-bordered w-full"
+				/>
+			</fieldset>
+			<fieldset class="fieldset mb-4">
 				<label class="fieldset-label" for="code">Verification Code</label>
 				<input
 					type="text"

@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"database/sql"
+	"fmt"
 	"log"
 	"net/http"
 	"time"
@@ -118,6 +119,30 @@ func (s *Server) HandleMFASetupPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Enrolling a second factor needs the current password, as disabling one
+	// does. Without it, anyone holding a stolen session could enroll an
+	// authenticator of their own and lock the account's owner out of it. The
+	// password is checked before the code, so a session alone is not even a
+	// code oracle. The checks and messages mirror HandleMFADisablePost; the
+	// page re-rendered is the setup page, with the same pending secret, so the
+	// user can correct the password without scanning a new QR code.
+	password := r.FormValue("password")
+	if password == "" {
+		s.renderMFASetupPage(w, r, user.Username, pending.Secret, "Password is required to enable MFA")
+		return
+	}
+	valid, err := auth.VerifyPassword(password, user.PasswordHash)
+	if err != nil {
+		log.Printf("[ERROR] HandleMFASetupPost: Failed to verify password: %v", err)
+		s.renderMFASetupPage(w, r, user.Username, pending.Secret, "An error occurred")
+		return
+	}
+	if !valid {
+		w.WriteHeader(http.StatusUnauthorized)
+		s.renderMFASetupPage(w, r, user.Username, pending.Secret, "Password is incorrect")
+		return
+	}
+
 	if code == "" {
 		s.renderMFASetupPage(w, r, user.Username, pending.Secret, "Please enter the verification code from your authenticator app.")
 		return
@@ -143,19 +168,42 @@ func (s *Server) HandleMFASetupPost(w http.ResponseWriter, r *http.Request) {
 	}
 	s.clearMFAAttempts(user.ID)
 
-	// Enable MFA for the user using the server-stored secret.
-	if err := s.datastore.Q.EnableMFA(r.Context(), db.EnableMFAParams{
-		ID:        user.ID,
-		MfaSecret: sql.NullString{String: pending.Secret, Valid: true},
-	}); err != nil {
+	// Enabling MFA is a credential change: whatever signed in with the password
+	// alone must sign in again with the second factor. End every other session
+	// (and MFA login challenge), every unexchanged authorization code and every
+	// token. The session that enabled MFA is kept, unlike a password change,
+	// which signs out even its own: this one has just proven both the password
+	// and the new factor.
+	cleanup := credentialCleanup{sessions: true, codes: true, tokens: true}
+	// Keep it by the id its row stores, read back through GetSession, rather
+	// than by the cookie's value: the comparison in DeleteOtherUserSessions is
+	// then between stored values, which stays right if session ids are stored
+	// hashed, and getSessionFromCookie knows the cookie's current name.
+	if sess, err := s.getSessionFromCookie(r); err == nil {
+		if row, err := s.datastore.Q.GetSession(r.Context(), sess.ID); err == nil {
+			cleanup.keepSessionID = row.ID
+		}
+	}
+	// Enable MFA with the server-stored secret, consume that pending secret
+	// (single use), and do the cleanup, in one transaction: MFA is never on
+	// with the old sessions and tokens still alive.
+	err = s.inTx(r.Context(), func(q *db.Queries) error {
+		if err := q.EnableMFA(r.Context(), db.EnableMFAParams{
+			ID:        user.ID,
+			MfaSecret: sql.NullString{String: pending.Secret, Valid: true},
+		}); err != nil {
+			return fmt.Errorf("enable MFA: %w", err)
+		}
+		if err := q.DeleteMFAEnrollmentPending(r.Context(), user.ID); err != nil {
+			return fmt.Errorf("delete pending MFA secret: %w", err)
+		}
+		return endCredentials(r.Context(), q, user.ID, cleanup)
+	})
+	if err != nil {
 		log.Printf("[ERROR] HandleMFASetupPost: Failed to enable MFA: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
 		s.renderMFASetupPage(w, r, user.Username, pending.Secret, "Failed to enable MFA. Please try again.")
 		return
-	}
-
-	// Consume the pending enrollment secret (single use).
-	if err := s.datastore.Q.DeleteMFAEnrollmentPending(r.Context(), user.ID); err != nil {
-		log.Printf("[ERROR] HandleMFASetupPost: Failed to delete pending MFA secret: %v", err)
 	}
 
 	s.debugf("HandleMFASetupPost: MFA enabled for user: %s", user.Username)
@@ -253,8 +301,17 @@ func (s *Server) HandleMFADisablePost(w http.ResponseWriter, r *http.Request) {
 	}
 	s.clearMFAAttempts(user.ID)
 
-	// Disable MFA
-	err = s.datastore.Q.DisableMFA(r.Context(), user.ID)
+	// Disable MFA. Disabling it is a credential change too, so, as with the
+	// others, no authorization code issued before it can be exchanged after
+	// it; the codes go in the same transaction. Sessions and tokens are left
+	// alone: they were established with a stronger sign-in than the account
+	// now requires.
+	err = s.inTx(r.Context(), func(q *db.Queries) error {
+		if err := q.DisableMFA(r.Context(), user.ID); err != nil {
+			return fmt.Errorf("disable MFA: %w", err)
+		}
+		return endCredentials(r.Context(), q, user.ID, credentialCleanup{codes: true})
+	})
 	if err != nil {
 		log.Printf("[ERROR] HandleMFADisablePost: Failed to disable MFA: %v", err)
 		s.renderAccountSettings(w, r, views.AccountSettingsView{

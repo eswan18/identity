@@ -406,6 +406,15 @@ WHERE id = bearer_hash(sqlc.arg(id)::text);
 DELETE FROM auth_sessions
 WHERE user_id = $1;
 
+-- name: DeleteOtherUserSessions :exec
+-- Every session of one user except the one making the request, for a change
+-- (enabling MFA) that should end every other browser but not this one.
+-- keep_session_id is the id as the row stores it (from GetSession), not the
+-- cookie's value.
+DELETE FROM auth_sessions
+WHERE user_id = sqlc.arg(user_id)
+  AND id <> sqlc.arg(keep_session_id)::text;
+
 -- name: UpdateUserPasswordWithTimestamp :exec
 UPDATE auth_users
 SET password_hash = $1, password_changed_at = now(), updated_at = now()
@@ -523,6 +532,13 @@ WHERE id = bearer_hash(sqlc.arg(id)::text) AND expires_at > now();
 -- name: DeleteMFAPending :exec
 DELETE FROM auth_mfa_pending WHERE id = bearer_hash(sqlc.arg(id)::text);
 
+-- name: DeleteUserMFAPending :exec
+-- Every MFA login challenge one user has open: each is a password check
+-- already passed, waiting only for a TOTP code. Deleted with the user's
+-- sessions, so a challenge opened with the old password cannot become a
+-- session after a password change.
+DELETE FROM auth_mfa_pending WHERE user_id = $1;
+
 -- name: DeleteExpiredMFAPending :exec
 DELETE FROM auth_mfa_pending WHERE expires_at <= now();
 
@@ -622,6 +638,14 @@ WHERE et.token_hash = $1
 UPDATE auth_email_tokens
 SET used_at = now()
 WHERE token_hash = $1 AND token_type = 'password_reset' AND used_at IS NULL;
+
+-- name: DeleteUserPasswordResetTokens :exec
+-- Every password reset token one user holds, used or not. Run when the
+-- password or the email address changes, so no link mailed before the change
+-- (perhaps to an address the account no longer has) can reset it afterwards.
+DELETE FROM auth_email_tokens
+WHERE user_id = $1
+  AND token_type = 'password_reset';
 
 -- name: DeleteExpiredPasswordResetTokens :exec
 DELETE FROM auth_email_tokens
@@ -785,6 +809,15 @@ SET revoked_at = now(),
 WHERE user_id = sqlc.arg(user_id)::uuid
   AND client_id = sqlc.arg(client_id)
   AND revoked_at IS NULL;
+
+-- name: DeleteUnconsumedUserAuthorizationCodes :execrows
+-- Codes issued to one user, for any client, and not yet exchanged. Run with
+-- RevokeAllUserTokens when a credential changes or the account closes: a code
+-- minted before the change could otherwise be redeemed after it, for a new
+-- refresh-token family the revocation never saw. Returns how many.
+DELETE FROM oauth_authorization_codes
+WHERE user_id = sqlc.arg(user_id)
+  AND consumed_at IS NULL;
 
 -- name: DeleteUnconsumedUserClientAuthorizationCodes :execrows
 -- Codes issued to one user for one client and not yet exchanged, so one in

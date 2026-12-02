@@ -12,7 +12,6 @@ import (
 	"github.com/eswan18/identity/pkg/auth"
 	"github.com/eswan18/identity/pkg/db"
 	"github.com/eswan18/identity/pkg/views"
-	"github.com/google/uuid"
 )
 
 // Self-service account deletion.
@@ -177,16 +176,12 @@ func (s *Server) HandleDeleteAccountPost(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Cut off every app and every browser now. Failures here are logged, not
-	// fatal: the account is already inactive, so tokens and sessions are
-	// rejected on use anyway.
-	userIDNullable := uuid.NullUUID{UUID: user.ID, Valid: true}
-	if err := s.datastore.Q.RevokeAllUserTokens(r.Context(), db.RevokeAllUserTokensParams{UserID: userIDNullable, Reason: string(revokedLogout)}); err != nil {
-		log.Printf("[ERROR] HandleDeleteAccountPost: revoke tokens: %v", err)
-	}
-	if err := s.datastore.Q.DeleteAllUserSessions(r.Context(), user.ID); err != nil {
-		log.Printf("[ERROR] HandleDeleteAccountPost: delete sessions: %v", err)
-	}
+	// Cut off every app and every browser now, and every authorization code,
+	// MFA login challenge and password-reset link in flight. Best-effort, as
+	// for deactivation: the account is already inactive, and the refresh grant
+	// and the code exchange both reject an inactive user, so a failure here is
+	// logged, not fatal.
+	s.endCredentialsBestEffort(r.Context(), "HandleDeleteAccountPost", user.ID, signOutEverywhere)
 	http.SetCookie(w, &http.Cookie{
 		Name:     "session_id",
 		Value:    "",

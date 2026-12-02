@@ -3,6 +3,7 @@ package httpserver
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -174,31 +175,27 @@ func (s *Server) HandleChangePasswordPost(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Update password in database
-	err = s.datastore.Q.UpdateUserPasswordWithTimestamp(r.Context(), db.UpdateUserPasswordWithTimestampParams{
-		PasswordHash: newPasswordHash,
-		ID:           user.ID,
+	// Update the password and log the user out everywhere, in one transaction,
+	// so the page never says the user was signed out when they were not. A
+	// password change is a credential change: delete all sessions (including
+	// the current one) and MFA login challenges, unexchanged authorization
+	// codes and password-reset links, and revoke all OAuth tokens.
+	err = s.inTx(r.Context(), func(q *db.Queries) error {
+		if err := q.UpdateUserPasswordWithTimestamp(r.Context(), db.UpdateUserPasswordWithTimestampParams{
+			PasswordHash: newPasswordHash,
+			ID:           user.ID,
+		}); err != nil {
+			return fmt.Errorf("update password: %w", err)
+		}
+		return endCredentials(r.Context(), q, user.ID, signOutEverywhere)
 	})
 	if err != nil {
-		log.Printf("[ERROR] HandleChangePasswordPost: Failed to update password: %v", err)
+		log.Printf("[ERROR] HandleChangePasswordPost: Failed to change password: %v", err)
 		s.renderChangePasswordError(w, r, http.StatusInternalServerError, "An error occurred")
 		return
 	}
 
 	s.debugf("HandleChangePasswordPost: Password updated successfully for user: %s", user.Username)
-
-	// A password change is a credential change: log the user out everywhere.
-	// Revoke all OAuth tokens and delete all sessions (including the current
-	// one) for this user, same as account deactivation does.
-	userIDNullable := uuid.NullUUID{UUID: user.ID, Valid: true}
-	if err := s.datastore.Q.RevokeAllUserTokens(r.Context(), db.RevokeAllUserTokensParams{UserID: userIDNullable, Reason: string(revokedLogout)}); err != nil {
-		log.Printf("[ERROR] HandleChangePasswordPost: Failed to revoke tokens: %v", err)
-		// Continue anyway - the password was already changed successfully.
-	}
-	if err := s.datastore.Q.DeleteAllUserSessions(r.Context(), user.ID); err != nil {
-		log.Printf("[ERROR] HandleChangePasswordPost: Failed to delete sessions: %v", err)
-		// Continue anyway - the password was already changed successfully.
-	}
 
 	// Clear the now-invalid session cookie and send the user back to login,
 	// mirroring HandleDeactivateAccountPost's redirect-to-login pattern.
@@ -409,9 +406,18 @@ func (s *Server) HandleChangeEmailPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = s.datastore.Q.UpdateUserEmail(r.Context(), db.UpdateUserEmailParams{
-		Email: newEmail,
-		ID:    user.ID,
+	// Change the address and delete every password-reset link, in one
+	// transaction. A link mailed before the change went to the old address,
+	// which may be exactly the mailbox the user is moving away from; it must
+	// not be able to reset the password afterwards.
+	err = s.inTx(r.Context(), func(q *db.Queries) error {
+		if err := q.UpdateUserEmail(r.Context(), db.UpdateUserEmailParams{
+			Email: newEmail,
+			ID:    user.ID,
+		}); err != nil {
+			return fmt.Errorf("update email: %w", err)
+		}
+		return endCredentials(r.Context(), q, user.ID, credentialCleanup{resetTokens: true})
 	})
 	if err != nil {
 		log.Printf("[ERROR] HandleChangeEmailPost: Failed to update email: %v", err)
@@ -635,21 +641,21 @@ func (s *Server) HandleDeactivateAccountPost(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Revoke all OAuth tokens for this user
-	userIDNullable := uuid.NullUUID{UUID: user.ID, Valid: true}
-	if err := s.datastore.Q.RevokeAllUserTokens(r.Context(), db.RevokeAllUserTokensParams{UserID: userIDNullable, Reason: string(revokedLogout)}); err != nil {
-		log.Printf("[ERROR] HandleDeactivateAccountPost: Failed to revoke tokens: %v", err)
-		// Continue anyway - account is deactivated, tokens will be rejected on use
-	}
+	// Sign the user out everywhere: every session and MFA login challenge (not
+	// just this session -- one on another device would otherwise outlive the
+	// deactivation), every unexchanged authorization code, every token and
+	// every password-reset link (GetPasswordResetTokenByHash does not check
+	// is_active, and a reset password can reactivate the account).
+	//
+	// Best-effort, outside a transaction: the account is already inactive, and
+	// what survives a failed step is refused on use anyway -- the refresh
+	// grant and the code exchange both reject an inactive user -- so a cleanup
+	// failure is logged rather than undoing the deactivation.
+	s.endCredentialsBestEffort(r.Context(), "HandleDeactivateAccountPost", user.ID, signOutEverywhere)
 
 	s.debugf("HandleDeactivateAccountPost: User %s deactivated successfully", user.Username)
 
-	// Delete the session and clear the cookie
-	cookie, _ := r.Cookie("session_id")
-	if cookie != nil {
-		s.datastore.Q.DeleteSession(r.Context(), cookie.Value)
-	}
-
+	// Clear the cookie.
 	http.SetCookie(w, &http.Cookie{
 		Name:     "session_id",
 		Value:    "",
