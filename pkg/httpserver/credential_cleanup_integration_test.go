@@ -372,12 +372,15 @@ func (s *OAuthFlowSuite) TestMFAEnableEndsOtherCredentials() {
 	s.Equal("invalid_grant", oauthErr, "a code issued before MFA was enabled must not be exchanged after it")
 }
 
-// codeExists reports whether an authorization code row is still stored.
+// codeExists reports whether an authorization code row is still stored. It
+// matches the code raw or as its SHA-256 hex, so it stays meaningful (rather
+// than vacuously false) once codes are stored hashed.
 func (s *OAuthFlowSuite) codeExists(code string) bool {
 	s.T().Helper()
 	var n int
 	s.Require().NoError(s.datastore.DB.QueryRowContext(s.T().Context(),
-		`SELECT count(*) FROM oauth_authorization_codes WHERE code = $1`, code).Scan(&n))
+		`SELECT count(*) FROM oauth_authorization_codes
+		 WHERE code IN ($1, encode(sha256(convert_to($1, 'UTF8')), 'hex'))`, code).Scan(&n))
 	return n > 0
 }
 
